@@ -49,8 +49,8 @@ inside the submodule confirms it is current). The one `#[allow(dead_code)]`
 on that `mod` line is there because this example calls a handful of its 245
 bindings. If the adapter is missing something or misbehaves, do not patch the
 submodule: put the smallest workaround in this example's own code, marked
-`WORKAROUND - ADAPTER DEFECT, NOT FILED`, and record it in TODO.md. There is
-one today (`load_bacnet_functions()` in `src/main.rs`).
+`WORKAROUND - ADAPTER DEFECT`, and record it in TODO.md. There is one today
+(`load_bacnet_functions()` in `src/main.rs`, cas-bacnet-stack#3970).
 
 ## Build
 
@@ -75,9 +75,11 @@ comment beside it saying why.
 ./target/release/BACnetExampleBSS [--port 47808] [--deviceID 389001]
 ```
 
-The library is loaded from `submodules/cas-bacnet-stack/bin/` of the checkout
-the executable was built in (`CARGO_MANIFEST_DIR`, at compile time), or from
-`CAS_BACNET_STACK_LIBRARY_PATH` when that is set. Interactive keys: `h`, `q`,
+The library is looked for in `CAS_BACNET_STACK_LIBRARY_PATH` (if set), then the
+executable's folder, then (a development checkout) `submodules/cas-bacnet-stack/bin/`
+found by walking up from the executable. Missing: the series' message on
+stderr, exit 1, never a panic - and no binding may be called before
+`load_bacnet_functions()` succeeds. `--help` / `--version` work without it. Interactive keys: `h`, `q`,
 `u`, `d` (on a terminal, followed by Enter).
 
 ## Conventions
@@ -134,7 +136,9 @@ entry to [CHANGELOG.md](CHANGELOG.md), then tag `vX.Y.Z`.
 only), the example (also the only compile gate the stack's Rust adapter has),
 runs the smoke test and (Linux) the Wire Tests, and publishes the example's
 executables, metrics and docs - never the stack library (a guard step fails the
-release if one reaches the assets).
+release on any `CASBACnetStack*` or `.node` file). It also runs the packaged
+executable without the library and requires the missing-library message and
+exit code 1.
 
 ## License
 

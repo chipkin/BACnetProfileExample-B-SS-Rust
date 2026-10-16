@@ -8,10 +8,13 @@
 # compiled in place from submodules/cas-bacnet-stack/adapters/rust/ and opens the library from
 # that bin/ folder at run time (libloading).
 #
-# THE STACK LIBRARY IS NEVER RELEASED. It is built here only to compile and test the example:
-# no .dll / .so goes into any uploaded artifact or release asset (the "Package" step copies only
-# the example's own executable, metrics and docs, and then checks that; the release job checks
-# again). Users build the library from the submodule themselves (README "Build").
+# A RELEASE SHIPS THE APP, NEVER THE STACK LIBRARY. The stack is built here only to compile and
+# test the example: no CASBACnetStack* library (and no .node addon) goes into any uploaded
+# artifact or release asset (the "Package" step copies only the example's own executable,
+# metrics and docs, and then checks that; the release job checks again). The packaged
+# executable is run once without the library, and must stop with the series' missing-library
+# message and exit code 1. Licensed users build the library from the submodule and put it next
+# to the executable (README "Run a release").
 #
 # The CAS BACnet Stack is a PRIVATE git submodule: the repository secret CAS_STACK_PAT must
 # hold a PAT with read access to chipkin/cas-bacnet-stack.
@@ -147,11 +150,32 @@ jobs:
             cp README.md TUTORIAL.md LICENSE dist/
             cp docs/PICS.md dist/
           fi
-          # The CAS BACnet Stack is never redistributed: refuse to upload any binary of it.
-          if find dist -type f | grep -iE '\.(dll|so|so\..*|node|lib|a|pdb|exp|dylib)$'; then
-            echo "FAIL: a CAS BACnet Stack binary is in dist/ - it is never released"; exit 1
+          # The CAS BACnet Stack is never redistributed: refuse to upload any file of it
+          # (the example's own executable is allowed).
+          if find dist -type f \( -iname 'CASBACnetStack*' -o -iname 'libCASBACnetStack*' -o -iname '*.node' \) | grep .; then
+            echo "FAIL: a CAS BACnet Stack library is in dist/ - it is never released"; exit 1
           fi
           ls -l dist
+
+      # The packaged executable, run the way a user runs a release - without the stack library -
+      # must stop with the missing-library message and exit 1, never panic. It runs from a folder
+      # outside the checkout, so the development fallback (submodules/cas-bacnet-stack/bin/, where
+      # this job built the library) cannot find it.
+      - name: Packaged app without the stack library -> clear message, exit 1
+        shell: bash
+        run: |
+          nolib="$RUNNER_TEMP/nolib"
+          mkdir -p "$nolib"
+          cp "dist/$(basename "${{ matrix.exe }}")" "$nolib/"
+          set +e
+          env -u CAS_BACNET_STACK_LIBRARY_PATH "$nolib/$(basename "${{ matrix.exe }}")" --port 47823 > "$nolib/out.log" 2>&1
+          code=$?
+          set -e
+          cat "$nolib/out.log"
+          first=$(head -n 1 "$nolib/out.log" | tr -d '\r')
+          [ "$first" = "ERROR: This example cannot run without the CAS BACnet Stack library." ] || { echo "FAIL: first line was: $first"; exit 1; }
+          [ "$code" = "1" ] || { echo "FAIL: exit code $code, want 1"; exit 1; }
+          echo "OK: missing-library message and exit code 1"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -190,8 +214,8 @@ jobs:
       - name: Guard - no CAS BACnet Stack binary in the release assets
         shell: bash
         run: |
-          if find release -type f | grep -iE '\.(dll|so|so\..*|node|lib|a|pdb|exp|dylib)$'; then
-            echo "FAIL: a CAS BACnet Stack binary is in the release assets - it is never released"; exit 1
+          if find release -type f \( -iname 'CASBACnetStack*' -o -iname 'libCASBACnetStack*' -o -iname '*.node' \) | grep .; then
+            echo "FAIL: a CAS BACnet Stack library is in the release assets - it is never released"; exit 1
           fi
           echo "OK: no stack binary in the release assets"
 

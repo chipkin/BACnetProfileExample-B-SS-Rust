@@ -150,7 +150,7 @@ submodule `submodules/cas-bacnet-stack` (tracking the `6.x` branch). The Rust
 edition loads the stack as a **shared library**
 (`CASBACnetStack_x64_Release.dll` on Windows / `libCASBACnetStack_x64_Release.so`
 on Linux) that you build from that submodule - **this repository and its
-releases never contain it**, and never contain the stack's Rust adapter either
+releases never contain it** (see [Run a release](#run-a-release)), and never contain the stack's Rust adapter either
 (it is compiled in place from the submodule). **To get the CAS BACnet Stack
 (and access to build this example), contact Chipkin:**
 <https://store.chipkin.com/services/stacks/bacnet-stack> or sales@chipkin.com.
@@ -241,12 +241,19 @@ The build has no warnings. It also compiles the stack's Rust adapter, from
 ./target/release/BACnetExampleBSS --port 47821 --deviceID 12345
 ```
 
-The executable loads the stack library when it starts, from
-`submodules/cas-bacnet-stack/bin/` of the checkout it was built in (the path is
-recorded at compile time). To load it from somewhere else - for example after
-moving the executable to another machine - set `CAS_BACNET_STACK_LIBRARY_PATH`
-to the library's full path (the adapter's own override). A missing library
-stops the program with `Error: failed to load the CAS BACnet Stack: ...`.
+The executable loads the stack library when it starts, before any other stack
+call. It looks, in this order:
+
+1. `CAS_BACNET_STACK_LIBRARY_PATH`, if it is set (the full path of the library
+   file - the stack's Rust adapter's own override);
+2. the **run directory** - the folder that holds the executable;
+3. in a development checkout only, `submodules/cas-bacnet-stack/bin/`, found
+   by walking up from the executable's folder (so `target/release/` finds the
+   library the submodule build put there - nothing to copy).
+
+If none of them has the library, the example prints the message shown in
+[Run a release](#run-a-release) to stderr and exits with code 1. `--help` and
+`--version` work without it.
 
 Expected output:
 
@@ -291,6 +298,40 @@ The Simulation carries on ramping from the nudged value, and a client
 re-reading it sees the change. Ctrl+C also shuts the device down cleanly. With
 stdin a pipe (as the Wire Tests run it), each byte is a key: a `q` written to
 it quits at once.
+
+## Run a release
+
+A GitHub release of this example contains **the example only**: the
+`BACnetExampleBSS` executable for Windows and Linux, `metrics-*.json`, and the
+docs. It does **not** contain the CAS BACnet Stack library - that is a
+commercially licensed (paid) Chipkin product, and it is never redistributed
+here. Without it the example cannot start; it says so and exits with code 1:
+
+```
+ERROR: This example cannot run without the CAS BACnet Stack library.
+
+  Missing file: CASBACnetStack_x64_Release.dll
+  Looked in:    C:\BACnetExampleBSS
+
+The CAS BACnet Stack is a commercially licensed (paid) library from Chipkin.
+It is not included in this release, so the example cannot start without it.
+
+  - To license the CAS BACnet Stack: https://store.chipkin.com/contact-us
+  - Licensed customers: build the library from the cas-bacnet-stack submodule
+    (see README.md) and place CASBACnetStack_x64_Release.dll next to this executable.
+```
+
+To run a release:
+
+1. **License the CAS BACnet Stack** - <https://store.chipkin.com/contact-us>.
+2. **Build the library** from the `cas-bacnet-stack` submodule
+   ([Build](#build), step 1): `CASBACnetStack_x64_Release.dll` on Windows,
+   `libCASBACnetStack_x64_Release.so` on Linux.
+3. **Put it next to the executable** (the run directory), or set
+   `CAS_BACNET_STACK_LIBRARY_PATH` to its full path, and start the example.
+
+CI checks this on every build: it runs the packaged executable without the
+library and requires the first line above and exit code 1.
 
 ## Verify
 
@@ -338,7 +379,9 @@ python tests/run_wire_tests.py --exe target\release\BACnetExampleBSS.exe --port 
 ```
 
 (`--exe` is needed: the tests' default is the C++ edition's `build/` folder,
-and Cargo builds into `target/release/`.) It ends with `ALL WIRE TESTS PASSED`
+and Cargo builds into `target/release/`. The library is found through the
+development-checkout fallback, `submodules/cas-bacnet-stack/bin/` - no copy
+next to the executable.) It ends with `ALL WIRE TESTS PASSED`
 (exit 0); about 40 seconds. [tests/README.md](tests/README.md) says what each
 check proves. **Verified on Windows only** (3 runs in a row, 36/36 checks
 each, no `[RETRY]` lines); this port has not been run on Linux. CI
@@ -358,8 +401,10 @@ same; this section is only about what is mechanically different in Rust.
   `libloading` and looks up each `BACnetStack_*` symbol at its first call. Every
   binding returns `Result` (an `Err` means the symbol was not found).
   `load_bacnet_functions()` in `src/main.rs` is the Rust edition's
-  `LoadBACnetFunctions()`: it points the adapter at the submodule's `bin/` and
-  makes the first call, before `--version` or anything else.
+  `LoadBACnetFunctions()`: it finds the library (see [Run](#run)), opens it,
+  points the adapter's `CAS_BACNET_STACK_LIBRARY_PATH` at that exact file, and
+  only then makes the first call - so a missing library is a message, never a
+  panic.
 - **Plain function pointers.** `BACnetStack_RegisterCallback*()` takes an
   `extern "C" fn`, not a closure, so every callback is a free-standing function
   that reads the device's state from one static
@@ -370,8 +415,10 @@ same; this section is only about what is mechanically different in Rust.
   socket (`std::net::UdpSocket`, non-blocking); the stack pulls one datagram
   per receive callback, as in every edition.
 
-One stack-adapter defect is worked around in this example's own code, marked
-in place - see [TODO.md](TODO.md).
+One stack-adapter defect
+([cas-bacnet-stack#3970](https://github.com/chipkin/cas-bacnet-stack/issues/3970))
+is worked around in this example's own code, marked in place - see
+[TODO.md](TODO.md).
 
 ## The BACnet profile example series
 

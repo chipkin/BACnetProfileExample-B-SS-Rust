@@ -343,7 +343,9 @@ a feature.
 
 | Symptom | Cause / fix |
 |---------|-------------|
-| `Error: failed to load the CAS BACnet Stack: ...` | The stack's shared library is not where the example looks: `submodules/cas-bacnet-stack/bin/` of the checkout it was built in. Build it there (README "Build", a separate step from `cargo build`), or set `CAS_BACNET_STACK_LIBRARY_PATH` to its full path. |
+| `ERROR: This example cannot run without the CAS BACnet Stack library.` (exit code 1) | The stack's shared library is in none of the folders listed under `Looked in:`. It is a licensed Chipkin product and is never part of a release. Build it from the submodule (README "Build", a separate step from `cargo build`) and put it next to the executable, or set `CAS_BACNET_STACK_LIBRARY_PATH` to its full path. In a development checkout, building it into `submodules/cas-bacnet-stack/bin/` is enough. |
+| `ERROR: The CAS BACnet Stack library could not be loaded.` | The file is there but the operating system refused it: built for another OS or architecture (the example wants x64), a truncated copy, or a missing dependency (the Visual C++ runtime on Windows). Rebuild it from the submodule for this machine. |
+| `CAS BACnet Stack version: not loaded ...` in `--version` | The same missing library; `--help` and `--version` still work without it. |
 | `Warning: ignoring invalid --port ...` / `--deviceID ...` | The value is not a whole number in range; the default is used. `--help` lists the options. |
 | App prints `Error: Failed to bind UDP port 47808 (Network Port 1).` | Another BACnet program is already using 47808. Stop it, or run with `--port <n>`. |
 | Client sends Who-Is but sees no I-Am | Firewall is blocking UDP 47808, or the client and device are on different subnets (Who-Is is a broadcast). Allow the port; test on the same subnet first. |

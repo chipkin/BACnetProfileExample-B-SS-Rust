@@ -677,66 +677,141 @@ extern "C" fn get_property_character_string(
 // 4. main()
 // -----------------------------------------------------------------------------
 
-/// Where the CAS BACnet Stack library is loaded from: the submodule's bin/,
-/// where its build puts it (README "Build"). CAS_BACNET_STACK_LIBRARY_PATH, the
-/// adapter's own override, wins when it is set.
-fn stack_library_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("CAS_BACNET_STACK_LIBRARY_PATH") {
-        return PathBuf::from(path);
-    }
-    let file_name = if cfg!(windows) {
+/// The stack library's file name on this OS (the stack's ReleaseDll / g++ build).
+fn stack_library_file_name() -> &'static str {
+    if cfg!(windows) {
         "CASBACnetStack_x64_Release.dll"
     } else if cfg!(target_os = "macos") {
         "libCASBACnetStack_x64_Release.dylib"
     } else {
         "libCASBACnetStack_x64_Release.so"
-    };
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("submodules").join("cas-bacnet-stack").join("bin").join(file_name)
+    }
+}
+
+/// Where the CAS BACnet Stack library is looked for, in order. Each entry is the
+/// full path of the file to open.
+///   1. CAS_BACNET_STACK_LIBRARY_PATH, the adapter's own override, if it is set.
+///   2. The run directory: the folder that holds this executable. A release
+///      ships the executable WITHOUT the library (it is a licensed product), so
+///      this is where a licensed customer puts it.
+///   3. A development checkout only: submodules/cas-bacnet-stack/bin/, where the
+///      submodule's build puts the library, found by walking up from the
+///      executable's folder (target/release/ -> the repository root). Searched
+///      only if that folder exists.
+fn stack_library_candidates() -> Vec<PathBuf> {
+    let file_name = stack_library_file_name();
+    let mut candidates = Vec::new();
+    if let Some(path) = std::env::var_os("CAS_BACNET_STACK_LIBRARY_PATH").filter(|path| !path.is_empty()) {
+        candidates.push(PathBuf::from(path));
+    }
+    if let Some(run_directory) = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from)) {
+        candidates.push(run_directory.join(file_name));
+        let checkout_bin = run_directory
+            .ancestors()
+            .map(|folder| folder.join("submodules").join("cas-bacnet-stack").join("bin"))
+            .find(|folder| folder.is_dir());
+        if let Some(folder) = checkout_bin {
+            candidates.push(folder.join(file_name));
+        }
+    }
+    candidates
+}
+
+/// Why the stack could not be loaded.
+enum StackLoadError {
+    /// No candidate folder has the library file.
+    Missing { searched: Vec<PathBuf> },
+    /// The file is there but the operating system or the adapter refused it.
+    Failed { path: PathBuf, error: String },
 }
 
 /// Load the CAS BACnet Stack - the Rust edition's LoadBACnetFunctions().
 ///
-/// The adapter opens the library at its first call, from the path in
-/// CAS_BACNET_STACK_LIBRARY_PATH (else ./bin/ under the working directory), so
-/// this sets that variable to stack_library_path() before any BACnetStack_*
-/// call. Single-threaded at this point (nothing else has started), so setting
-/// a process environment variable is safe.
-fn load_bacnet_functions() -> Result<(), String> {
-    let path = stack_library_path();
+/// The adapter opens the library at its first BACnetStack_* call, from the path
+/// in CAS_BACNET_STACK_LIBRARY_PATH. So this finds the library first (above),
+/// opens it here, and only then points that variable at the exact file found
+/// and makes the first call. Single-threaded at this point (nothing else has
+/// started), so setting a process environment variable is safe.
+///
+/// WORKAROUND - ADAPTER DEFECT (cas-bacnet-stack#3970, TODO.md): the adapter's
+/// load_library() calls `.unwrap()` on the load, so a missing or broken library
+/// PANICS inside its Lazy static on the first BACnetStack_* call, instead of
+/// returning the Err that every binding's BACnetResult promises. No binding is
+/// touched until the library has been found and opened here, so a missing
+/// library is reported as a message, never a panic.
+fn load_bacnet_functions() -> Result<(), StackLoadError> {
+    let candidates = stack_library_candidates();
+    let Some(path) = candidates.iter().find(|path| path.is_file()).cloned() else {
+        return Err(StackLoadError::Missing { searched: candidates });
+    };
+    let probe = unsafe { libloading::Library::new(&path) }
+        .map_err(|error| StackLoadError::Failed { path: path.clone(), error: error.to_string() })?;
     std::env::set_var("CAS_BACNET_STACK_LIBRARY_PATH", &path);
-
-    // WORKAROUND - ADAPTER DEFECT, NOT FILED (TODO.md): the adapter's
-    // load_library() calls `.unwrap()` on the load, so a missing or broken
-    // library PANICS inside its Lazy static on the first BACnetStack_* call,
-    // instead of returning the Err that every binding's BACnetResult promises.
-    // Open the same path here first, so a missing library is reported as an
-    // error line, like the C++ edition's, instead of a panic.
-    let probe = unsafe { libloading::Library::new(&path) }.map_err(|error| format!("{}: {error}", path.display()))?;
-    let loaded = bacnet::BACnetStack_GetAPIMajorVersion().map(|_| ()).map_err(|error| error.to_string());
+    let loaded = bacnet::BACnetStack_GetAPIMajorVersion()
+        .map(|_| ())
+        .map_err(|error| StackLoadError::Failed { path: path.clone(), error: error.to_string() });
     drop(probe); // the adapter holds its own handle now
     loaded
 }
 
+/// Print why the stack could not be loaded, to stderr - the series' message.
+fn print_stack_load_error(error: &StackLoadError) {
+    match error {
+        StackLoadError::Missing { searched } => {
+            let file_name = stack_library_file_name();
+            let mut folders: Vec<String> = Vec::new();
+            for path in searched {
+                let folder = path.parent().map(|folder| folder.display().to_string()).unwrap_or_default();
+                if !folders.contains(&folder) {
+                    folders.push(folder);
+                }
+            }
+            eprintln!("ERROR: This example cannot run without the CAS BACnet Stack library.");
+            eprintln!();
+            eprintln!("  Missing file: {file_name}");
+            eprintln!("  Looked in:    {}", folders.join("\n                "));
+            eprintln!();
+            eprintln!("The CAS BACnet Stack is a commercially licensed (paid) library from Chipkin.");
+            eprintln!("It is not included in this release, so the example cannot start without it.");
+            eprintln!();
+            eprintln!("  - To license the CAS BACnet Stack: https://store.chipkin.com/contact-us");
+            eprintln!("  - Licensed customers: build the library from the cas-bacnet-stack submodule");
+            eprintln!("    (see README.md) and place {file_name} next to this executable.");
+        }
+        StackLoadError::Failed { path, error } => {
+            eprintln!("ERROR: The CAS BACnet Stack library could not be loaded.");
+            eprintln!();
+            eprintln!("  File:  {}", path.display());
+            eprintln!("  Error: {error}");
+            eprintln!();
+            eprintln!("Build it from the cas-bacnet-stack submodule (see README.md) for this");
+            eprintln!("operating system and architecture, and place it next to this executable.");
+        }
+    }
+}
+
 fn main() -> ExitCode {
     // --- Load the CAS BACnet Stack -------------------------------------------
-    // Before any other BACnetStack_* call - even --version, which prints the
-    // loaded stack's version.
-    if let Err(error) = load_bacnet_functions() {
-        println!("Error: failed to load the CAS BACnet Stack: {error}");
-        println!("Build it from the submodule into submodules/cas-bacnet-stack/bin/ - see README.md \"Build\".");
-        return ExitCode::FAILURE;
+    // Before any other BACnetStack_* call. --help and --version still work
+    // without it (the stack line of the banner then says it is not loaded).
+    let stack = load_bacnet_functions();
+    if stack.is_ok() {
+        helper::set_stack_loaded();
+        // Firmware_Revision (Device object property 44) - the STACK's version,
+        // not this example's own (that is Application_Software_Version /
+        // APP_VERSION). Set before the Device object is ever readable.
+        state().firmware_revision = helper::stack_version();
     }
-
-    // Firmware_Revision (Device object property 44) - the STACK's version, not
-    // this example's own (that is Application_Software_Version / APP_VERSION).
-    // Set after the stack loads and before the Device object is ever readable.
-    state().firmware_revision = helper::stack_version();
 
     // --- Command line + version ----------------------------------------------
     // --help / --version print and exit, so handle them before we bind a socket.
     let arguments: Vec<String> = std::env::args().collect();
     if helper::handle_help_and_version_args(&arguments, APP_NAME, APP_VERSION) {
         return ExitCode::SUCCESS;
+    }
+    if let Err(error) = &stack {
+        print_stack_load_error(error);
+        return ExitCode::FAILURE;
     }
     let port = helper::parse_port_arg(&arguments, 47808);
     let device_instance = helper::parse_device_id_arg(&arguments, DEFAULT_DEVICE_INSTANCE);

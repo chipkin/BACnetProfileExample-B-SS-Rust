@@ -30,6 +30,9 @@ v1.3.0).
   interface; the subnet broadcast then falls back to 255.255.255.255, as in
   the C++ helper (it used to fall back to loopback).
 - `send_i_am()` takes the device instance only (the bound port is known).
+- `stack_version()` answers `not loaded (...)` until `main()` calls
+  `set_stack_loaded()`, so `--help` / `--version` never touch a binding
+  without the library (the adapter panics then, cas-bacnet-stack#3970).
 - `print_version()` prints the series' three version lines;
   `handle_help_and_version_args()` / `print_help()` print the C++ helper's
   `--help` text and the key list.

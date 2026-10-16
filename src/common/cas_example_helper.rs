@@ -46,7 +46,7 @@
 use std::io::Read;
 use std::net::Ipv4Addr;
 use std::panic::catch_unwind;
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 
@@ -324,8 +324,22 @@ pub fn send_i_am(device_instance: u32) -> bool {
 // Version, help and the command line
 // -----------------------------------------------------------------------------
 
-/// The loaded CAS BACnet Stack's version, "major.minor.patch.build".
+/// Whether main() has loaded the CAS BACnet Stack. Until it has, no binding
+/// may be called: the stack's Rust adapter panics on a missing library
+/// (cas-bacnet-stack#3970).
+static STACK_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Record that the CAS BACnet Stack library is loaded (main() calls this).
+pub fn set_stack_loaded() {
+    STACK_LOADED.store(true, Ordering::SeqCst);
+}
+
+/// The loaded CAS BACnet Stack's version, "major.minor.patch.build", or a note
+/// that it is not loaded (--help / --version work without the library).
 pub fn stack_version() -> String {
+    if !STACK_LOADED.load(Ordering::SeqCst) {
+        return "not loaded (the CAS BACnet Stack library was not found)".to_string();
+    }
     format!(
         "{}.{}.{}.{}",
         bacnet::BACnetStack_GetAPIMajorVersion().unwrap_or(0),

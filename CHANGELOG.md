@@ -41,8 +41,21 @@ BACnet way, and the C++ edition's Wire Tests run against this program unchanged.
   in place (`#[path]` module), and the stack library is loaded from
   `submodules/cas-bacnet-stack/bin/`, where it is built - no copy next to the
   executable. A library that cannot be loaded makes the adapter panic, so
-  `load_bacnet_functions()` probes it first, marked as a workaround (adapter
-  defect, not filed - TODO.md).
+  `load_bacnet_functions()` finds and opens it before any binding is touched,
+  marked as a workaround (adapter defect
+  [cas-bacnet-stack#3970](https://github.com/chipkin/cas-bacnet-stack/issues/3970),
+  TODO.md).
+- **A release ships the app without the stack library** (owner ruling
+  2026-10-16). At start-up, before any stack call, the example looks for the
+  library in `CAS_BACNET_STACK_LIBRARY_PATH` (if set), then the folder that
+  holds the executable, then - in a development checkout only -
+  `submodules/cas-bacnet-stack/bin/` found by walking up from the executable.
+  If none has it, it prints the series' message (`ERROR: This example cannot
+  run without the CAS BACnet Stack library.`, the missing file name, every
+  folder searched, and where to license the stack) to stderr and exits with
+  code 1 - never a panic. `--help` and `--version` work without it. No path is
+  fixed at compile time. A library that is present but cannot be loaded gets
+  its own `ERROR:` message, exit 1.
 - **The executable is `BACnetExampleBSS`**, the C++ edition's name
   (`[[bin]]` in `Cargo.toml`).
 - Start-up follows the C++ `main()` step for step: load the stack, `--help` /
@@ -61,9 +74,11 @@ BACnet way, and the C++ edition's Wire Tests run against this program unchanged.
   (the primary interface's real subnet mask).
 - Protocol_Revision 30 (from the stack at the pin).
 - `.gitignore` covers every stack binary name; `release.yml` builds the stack
-  only to compile and test, runs the Wire Tests on Linux, and never puts the
-  stack's `.dll` / `.so` into an artifact or release asset (the package step
-  and a guard step in the release job check it).
+  only to compile and test, runs the Wire Tests on Linux, and publishes the
+  executable, metrics and docs but never a `CASBACnetStack*` library or
+  `.node` file (the package step and a guard step in the release job check
+  it). It runs the packaged executable without the library and requires the
+  missing-library message's first line and exit code 1.
 - README, TUTORIAL, AGENTS.md, docs/PICS.md and docs/objects.json rewritten
   for the above.
 

@@ -5,15 +5,16 @@
 to review the result for conformance, and what goes wrong when you get it
 subtly right.
 
-Read this once before you start changing `main.rs`. The most expensive
+Read this once before you start changing `src/main.rs`. The most expensive
 mistake in this example is silent, and the section it lives in is
 [Add a second analog input](#add-a-second-analog-input).
 
 - [Extending the example](#extending-the-example)
+- [Replacing the Simulation with your sensor](#replacing-the-simulation-with-your-sensor)
 - [What each object type needs you to serve](#what-each-object-type-needs-you-to-serve)
 - [Who serves what: the application or the stack?](#who-serves-what-the-application-or-the-stack)
 - [Why callbacks read from `device_state::STATE`](#why-callbacks-read-from-device_statestate)
-- [Interactive commands are a simplification](#interactive-commands-are-a-simplification)
+- [Interactive keys are a simplification](#interactive-keys-are-a-simplification)
 - [Reviewing your device](#reviewing-your-device)
 - [Troubleshooting](#troubleshooting)
 
@@ -21,21 +22,22 @@ mistake in this example is silent, and the section it lives in is
 
 The example is intentionally small so it's easy to change.
 
-**Change a sensor's value or name** - edit the constants / callbacks in
-`main.rs` (e.g. `common::device_state::STATE.lock().unwrap().analog_input_1_value`,
-or the `"Bronze"` string in `get_property_character_string`).
+**Change a sensor's value or name** - the live values are fields of the
+device state (`common::device_state::state().analog_input_1_value`, changed
+only by the Simulation in `src/main.rs` section 2); the names are the strings
+in `get_property_character_string` (e.g. `"Bronze"`).
 
 **Change the device identity before you ship** - vendor ID, vendor name,
 model name, description, firmware revision and device name are all in the
-`CHANGE ALL OF THIS BEFORE YOU SHIP` block at the top of `main.rs` §1, with a
+`CHANGE ALL OF THIS BEFORE YOU SHIP` block in section 1 of `src/main.rs`, with a
 per-field note on each saying what to change it to. That block is the
 authoritative checklist; it is in the source rather than here so it cannot be
 skipped by someone who only reads the code. Keep the application-owned socket
 + `cas_example_helper::register_common_callbacks()` shape, the habit of
 checking every `BACnetStack_*` return value, and the
 callbacks-read-from-a-shared-static pattern - those are part of the shape,
-not the identity, and every sibling example (C++/C#/Python) keeps the first
-two of those too.
+not the identity, and every sibling example (C++/C#/Python/Go) keeps the
+first two of those too.
 
 ### Add a second analog input
 
@@ -73,8 +75,8 @@ easy to miss and the one BTL will fail you for.
 > properties an application is not expected to serve - the Device's
 > `Max_APDU_Length_Accepted`, `APDU_Timeout` and `Number_Of_APDU_Retries`
 > among them. Write `*error_code` only where *this device* knows the read is
-> wrong; `main.rs` does it in exactly one place - `State_Text` with an
-> out-of-range array index (`c::ERROR_CODE_INVALID_ARRAY_INDEX`).
+> wrong; `src/main.rs` does it in exactly one place - `State_Text` with an
+> out-of-range array index (`ERROR_CODE_INVALID_ARRAY_INDEX`).
 >
 > It is worse than "wrong value": the object's `Property_List` **still
 > advertises `Units` (117)**. So the object actively claims to have the
@@ -88,25 +90,25 @@ easy to miss and the one BTL will fail you for.
 > is exactly the failure mode, not evidence against it.**
 
 ```rust
-// 1) a new instance number (in §1 Configuration).
+// 1) a new instance number (in section 1 of src/main.rs).
 //    Naming: a second object of a type is "<Colour> 2" - so Analog Input 2 is
 //    "Bronze 2", NOT a new colour. Each object TYPE owns one colour series-wide.
 const ANALOG_INPUT_2_INSTANCE: u32 = 2; // "Bronze 2"
 // ... and add an `analog_input_2_value: f32` field to `DeviceState` in
-// device_state.rs, initialized in `DeviceState::new()` - it must live in the
-// shared static, not a main()-local, because get_property_real cannot
+// src/common/device_state.rs (with its starting value in STATE) - it must live
+// in the shared static, not a main()-local, because get_property_real cannot
 // capture a local (see "Why callbacks read from device_state::STATE" below).
 
 // 2) add the object (in main(), next to the other BACnetStack_AddObject calls).
 //    Check the return, like every other stack call in this file.
-if !bacnet::BACnetStack_AddObject(device_id, c::OBJECT_TYPE_ANALOG_INPUT, ANALOG_INPUT_2_INSTANCE).unwrap_or(false) {
-    eprintln!("Error: Failed to add Analog Input 2 (Bronze 2).");
-    return std::process::ExitCode::FAILURE;
+if !ok(bacnet::BACnetStack_AddObject(device_instance, OBJECT_TYPE_ANALOG_INPUT, ANALOG_INPUT_2_INSTANCE)) {
+    println!("Error: Failed to add Analog Input {ANALOG_INPUT_2_INSTANCE} (Bronze 2).");
+    return ExitCode::FAILURE;
 }
 
 // 3) serve its Present_Value + Object_Name:
-//    get_property_real:              AI/2 + Present_Value -> *value = state.analog_input_2_value
-//    get_property_character_string:  AI/2 + Object_Name    -> write_character_string("Bronze 2", ...)
+//    get_property_real:              AI/2 + Present_Value -> *value = device.analog_input_2_value
+//    get_property_character_string:  AI/2 + Object_Name    -> return answer("Bronze 2");
 
 // 4) DO NOT SKIP: serve its Units, in get_property_enumerated.
 //    Units is a REQUIRED property of an Analog Input. The existing check reads
@@ -115,7 +117,12 @@ if !bacnet::BACnetStack_AddObject(device_id, c::OBJECT_TYPE_ANALOG_INPUT, ANALOG
 //    of erroring, and the object is NON-CONFORMANT. It will still appear in
 //    Object_List and its Present_Value will read back perfectly, so the device
 //    looks healthy right up until BTL certification.
-//    get_property_enumerated: AI/2 + Units -> *value = c::ENGINEERING_UNITS_DEGREES_CELSIUS
+//    get_property_enumerated: AI/2 + Units -> *value = ENGINEERING_UNITS_DEGREES_CELSIUS
+//
+//    If you enable Reliability on the new object too (SetPropertyEnabled, as
+//    main() does for Analog Input 1), serve it here as well: a declined
+//    Reliability reads no-fault-detected, so a broken sensor would report
+//    itself healthy - and Status_Flags FAULT, derived from it, would agree.
 ```
 
 Then re-run the README's Verify steps **against Analog Input 2**, not just
@@ -130,7 +137,7 @@ catches it.
 There is no commandable-output section in this tutorial - **B-SS has no
 outputs**: every object in this profile is a read-only input, so there is no
 priority array, no `Relinquish_Default`, no `Set*` callback anywhere in
-`main.rs`. If you need a commandable object (Analog Output, Binary Output,
+`src/main.rs`. If you need a commandable object (Analog Output, Binary Output,
 Multi-State Output, or a Value object with `Priority_Array` enabled), that is
 a *different* profile (B-SA or B-ASC) - see
 [BACnetProfileExample-B-ASC-Node](https://github.com/chipkin/BACnetProfileExample-B-ASC-Node)
@@ -149,10 +156,30 @@ in the PICS before you reach for it.
 The recipe that *is* relevant to a Smart Sensor - adding another read-only
 input of a **different** type - follows the same four-step shape as
 [Add a second analog input](#add-a-second-analog-input) above: a new instance
-number (in `DeviceState` if it needs to be mutable, or a plain `const` if it
-does not), `BACnetStack_AddObject`, `Object_Name` + the type's other required
+number (and a `DeviceState` field for its value), `BACnetStack_AddObject`, `Object_Name` + the type's other required
 value property (`Polarity` for a Binary Input, `Number_Of_States` for a
 Multi-State Input), and a diff against the existing object of that type.
+
+## Replacing the Simulation with your sensor
+
+Section 2 of `src/main.rs` is the sensor **Simulation**: non-BACnet scaffolding
+that stands in for the physical world, outside the BACnet Surface.
+`sensor_simulation_tick()` runs beside `BACnetStack_Tick()` in the main loop
+and, once a second, moves the three readings and checks the (simulated) sensor
+wire. To make this a real sensor:
+
+1. Replace `sensor_simulation_tick()` with your hardware sampling. Write the
+   readings into the device state (`state().analog_input_1_value = ...`); the
+   callbacks only ever hand those fields back. Never sample slow hardware
+   (I2C, SPI, an ADC conversion) inside a `get_property_*` callback - it runs
+   inside `BACnetStack_Tick()` and would delay all BACnet processing.
+2. Set `analog_input_1_reliability` from your hardware's own diagnostics (a
+   reading pinned at a rail, a sensor that stopped answering): open-loop,
+   shorted-loop, no-sensor, ... (cl. 12.2.9). The stack derives the FAULT bit
+   of `Status_Flags` from it; you serve nothing else.
+3. Delete the test-only hook (`SENSOR_FAULT_FILE_VARIABLE`,
+   `CAS_EXAMPLE_TEST_SENSOR_FAULT_FILE`). It exists so a Wire Test can break
+   the simulated wire; a real device's wire breaks on its own.
 
 ## What each object type needs you to serve
 
@@ -162,7 +189,7 @@ infer it:
 
 | Object type | You must serve | Plus |
 |---|---|---|
-| Analog Input | `Present_Value` (Real), `Object_Name`, `Units` | `Out_Of_Service` |
+| Analog Input | `Present_Value` (Real), `Object_Name`, `Units` | `Out_Of_Service`; `Reliability` once you enable it |
 | Binary Input | `Present_Value` (Enumerated), `Object_Name` | `Polarity`, `Out_Of_Service` |
 | Multi-State Input | `Present_Value` (Unsigned), `Object_Name` | `Number_Of_States`, `Out_Of_Service` |
 
@@ -183,29 +210,29 @@ property?" For Analog Input 1, the whole picture:
 | `Object_Type` | **stack** | generated |
 | `Object_List` | **stack** | generated (Device object) |
 | `Property_List` | **stack** | generated |
-| `Status_Flags` | **stack** | generated |
+| `Status_Flags` | **stack** | generated; its FAULT bit from `Reliability` (cl. 12.2.7) |
 | `Event_State` | **stack**, sort of | no intrinsic alarming here, so nothing serves it - it reads `normal` only because `normal` is the enumeration's zero value and the stack substitutes a datatype default. Correct by coincidence, not design. |
 | `Out_Of_Service` | **you** | `get_property_bool` - matched on property (+ type) only |
 | `Present_Value` | **you** | `get_property_real` |
 | `Object_Name` | **you** | `get_property_character_string` |
 | `Units` | **you** | `get_property_enumerated` |
+| `Reliability` *(optional, enabled)* | **you** | `get_property_enumerated` - must always answer once enabled |
 
 Every object, not just this one, is in [docs/PICS.md](docs/PICS.md).
 
 Two more traps worth calling out explicitly, both silent:
 
 - **Two `networkType`/Network Port instance identifiers, easy to confuse.**
-  `c::NETWORK_PORT_NETWORK_TYPE_IPV4` (5, a *property* enumeration passed to
+  `NETWORK_PORT_NETWORK_TYPE_IPV4` (5, a *property* enumeration passed to
   `BACnetStack_AddNetworkPortObject`) is a *different* thing from the *link*
   identifier every transport call and `SendIAm` use - the Network Port
-  object's own **instance** (`c::NETWORK_PORT_INSTANCE`, 1 in this example),
-  which `cas_example_helper::register_common_callbacks()` and `send_i_am()`
-  both read directly (as a compile-time constant, not a parameter - see
-  "Why callbacks read from `device_state::STATE`" below for why that had to
-  become a constant rather than an argument). Mixing them up compiles (both
-  are plain integers) and can silently misroute a multi-port device; a
-  single-port example like this one is forgiving of the mistake, which is
-  exactly why it is worth naming.
+  object's own **instance** (`NETWORK_PORT_INSTANCE`, 1 in this example),
+  which `main()` hands the helper with
+  `cas_example_helper::set_network_port_instance()`, as the C++ edition's
+  `SetNetworkPortInstance()` does. Mixing them up compiles (both are plain
+  integers) and can silently misroute a multi-port device; a single-port
+  example like this one is forgiving of the mistake, which is exactly why it
+  is worth naming.
 - **The stack's own errorCode default is NOT "no error."**
   `get_property_character_string`'s `State_Text` branch is the one place
   this file writes `*error_code` - it is pre-seeded with `success`, so a
@@ -220,9 +247,9 @@ a richer profile - see the series table in [README.md](README.md).
 
 ## Why callbacks read from `device_state::STATE`
 
-If you have read the C++/C#/Python editions of this example, their
-`Get*Property` callbacks read plain module-level/global variables (C++,
-Python) or `static` fields (C#) directly - nothing unusual there. This
+If you have read the C++ edition of this example, its `GetProperty*`
+callbacks read plain global variables (`g_analogInput1Value`, ...) directly -
+nothing unusual there. This
 edition looks different for one specific, load-bearing reason:
 `BACnetStack_RegisterCallbackGetProperty*` takes `Option<extern "C" fn(...)>`
 - a **plain, non-capturing function pointer type**, not a closure type. A
@@ -231,45 +258,41 @@ unnameable type that does not coerce to a bare `fn` pointer - the compiler
 rejects it outright, it is not a runtime footgun you can work around with
 `unsafe`.
 
-So every `get_property_*` function in `main.rs` is a free-standing
+So every `get_property_*` function in `src/main.rs` is a free-standing
 `extern "C" fn` item, and the only state it can see is `static` state:
-`common::device_state::STATE`, a `once_cell::sync::Lazy<Mutex<DeviceState>>`.
-`main()` writes through the same lock (recording the discovered IP addressing
-at start-up; nudging `analog_input_1_value` from the interactive-command
-loop). If you add mutable per-object state (a second Analog Input's value, a
-Binary Input you actually toggle), it goes in `DeviceState` in
-`common/device_state.rs`, not a `main()`-local `let mut`.
+`common::device_state::STATE`, a `once_cell::sync::Lazy<Mutex<DeviceState>>`,
+reached through `state()`. `main()` writes through the same lock (the
+discovered IP addressing at start-up; the Simulation's readings and
+Reliability every second; the `u` / `d` keys). If you add mutable per-object
+state (a second Analog Input's value), it goes in `DeviceState` in
+`src/common/device_state.rs`, not a `main()`-local `let mut`. Never hold the
+lock across a `BACnetStack_*` call: the stack calls the callbacks, which take
+the same lock, from inside `BACnetStack_Tick()`.
 
-This is also why `c::NETWORK_PORT_INSTANCE` is a compile-time constant in
-`common/constants.rs` rather than a parameter threaded through
-`register_common_callbacks(udp, network_port_instance)` the way the
-C++/C#/Python editions do it: the transport callbacks in
-`cas_example_helper.rs` are themselves plain `extern "C" fn` items and cannot
-capture a parameter either.
+The transport callbacks in `src/common/cas_example_helper.rs` follow the same
+rule: the socket, the bound port and the Network Port instance they need are
+statics there (`set_network_port_instance()` stores the instance).
 
-## Interactive commands are a simplification
+## Interactive keys are a simplification
 
-The C++ edition polls raw console keys (including arrow-key escape sequences)
-every millisecond in its own loop. The C# edition uses .NET's built-in
-non-blocking `Console.KeyAvailable`/`Console.ReadKey`. The Python edition
-picks a platform-appropriate raw-mode poller (`msvcrt` on Windows,
-`termios`/`tty`/`select` on POSIX).
+The C++ edition reads single raw key presses - `_kbhit()`/`_getch()` on
+Windows, a raw-mode terminal on POSIX - including the arrow keys. Rust's
+standard library cannot switch a terminal out of line mode (that needs a
+platform crate such as `crossterm`, which this example does without), so:
 
-Rust's standard library has **no** non-blocking single-keypress read on any
-platform - genuinely raw terminal mode needs a platform-specific crate (e.g.
-`crossterm`), which this example deliberately avoids to keep the dependency
-list to exactly `libloading`/`once_cell`/`ctrlc` (see `Cargo.toml`). Instead,
-`main.rs` reads **line-buffered** commands: type `up`, `down`, `h` or `q` and
-press Enter. A background thread blocks on `stdin.read_line()` (there is no
-portable non-blocking version of that in `std` either) and forwards completed
-commands to the main loop over an `mpsc` channel, drained without blocking
-(`try_recv()`) once per tick.
-
-This also removes the need for a TTY check the other editions have: when
-stdin is not an interactive console (a background process, the CI smoke
-test, output piped to a file), `read_line()` simply returns `Ok(0)`
-immediately (EOF), the reader thread exits quietly, and the main loop keeps
-ticking the stack - Ctrl+C (via the `ctrlc` crate) still works either way.
+- A background thread reads **stdin one byte at a time** and hands each key to
+  the main loop over an `mpsc` channel; `cas_example_helper::poll_key()` drains
+  it without blocking, once per tick, as the C++ `PollKey()` is polled. The
+  thread never touches the stack.
+- On a **terminal**, the terminal itself holds the line until Enter, so press
+  the key and then Enter. `u` and `d` stand in for the up and down arrows (an
+  arrow's `ESC [ A` / `ESC [ B` is still understood where a terminal passes
+  one through).
+- From a **pipe** - how the Wire Tests run the example - each byte is a key, as
+  in the C++ edition: a `q` written to stdin quits at once.
+- When stdin is closed (a background process, `< /dev/null`), the reader
+  thread ends and the device keeps running; Ctrl+C (the `ctrlc` crate) still
+  stops it cleanly.
 
 ## Reviewing your device
 
@@ -284,11 +307,14 @@ rather than against "it looked fine in the explorer":
    are the three shapes a missed callback takes.
 3. Diff a new object of a type against the existing one of that type. Anything
    that differs and shouldn't is a callback that matched on instance.
-4. Send a **WriteProperty** to any object and confirm it is rejected - a B-SS
-   Smart Sensor is read-only, and this example never registers a `Set*`
-   callback, so the stack has nothing to consult and declines on its own.
+4. Send a **WriteProperty** to any object and confirm it is rejected (Reject
+   `unrecognized-service`) - a B-SS Smart Sensor is read-only, and this example
+   never enables WriteProperty.
 5. Read `State_Text[4]` on Multi-State Input 1 (which only has 3 states) and
    confirm `invalid-array-index`, not an empty string.
+6. Run the Wire Tests (README "Wire Tests"). If you added a feature, add a
+   check for it and prove the check fails without the feature: remove it,
+   rebuild, confirm the executable changed, see the check fail, restore.
 
 ### Keeping the PICS honest
 
@@ -304,9 +330,9 @@ python tools/gen-objects-properties.py BACnetProfileExample-B-SS-Rust --check   
 
 (That tool lives in the example-series repository, not in this one. If you
 only have this repository, edit the generated block by hand and keep it
-matching the callbacks in `main.rs`.)
+matching the callbacks in `src/main.rs`.)
 
-When you add an object or a property to `main.rs`, update `docs/objects.json`
+When you add an object or a property to `src/main.rs`, update `docs/objects.json`
 in the same change and regenerate. The `app` list is what the callbacks
 serve; `accepted` is for a required property you deliberately leave to the
 stack's default, and each one needs a justification. Anything required, not
@@ -317,10 +343,10 @@ a feature.
 
 | Symptom | Cause / fix |
 |---------|-------------|
-| Panic on start-up mentioning "failed to load ... CASBACnetStack_x64_Release" | The native library is missing from next to the built executable. See README.md [Build the native CAS BACnet Stack library](README.md#build-the-native-cas-bacnet-stack-library) - it is a separate step from `cargo build`. |
-| Panic/error mentioning `CASBACnetStack_x64_Debug` | You are looking at stale instructions or a hand-edited copy of `load_library()` - this vendored copy always resolves the **Release** name; see [Why only a Release build](README.md#why-only-a-release-build) and `src/cas_bacnet_stack/README.md`. |
-| The process exits immediately with an "unrecognized argument" error | Check your flags against `--help` - this example's CLI parser is hand-rolled (no `clap`) and only understands `--port`, `--deviceID`, `--help`, `--version`. |
-| App prints *"could not bind UDP port 47808"* | Another BACnet program is already using 47808. Stop it, or run with `--port <n>`. |
+| `Error: failed to load the CAS BACnet Stack: ...` | The stack's shared library is not where the example looks: `submodules/cas-bacnet-stack/bin/` of the checkout it was built in. Build it there (README "Build", a separate step from `cargo build`), or set `CAS_BACNET_STACK_LIBRARY_PATH` to its full path. |
+| `Warning: ignoring invalid --port ...` / `--deviceID ...` | The value is not a whole number in range; the default is used. `--help` lists the options. |
+| App prints `Error: Failed to bind UDP port 47808 (Network Port 1).` | Another BACnet program is already using 47808. Stop it, or run with `--port <n>`. |
 | Client sends Who-Is but sees no I-Am | Firewall is blocking UDP 47808, or the client and device are on different subnets (Who-Is is a broadcast). Allow the port; test on the same subnet first. |
-| A WriteProperty you sent is rejected | Correct behaviour - this device is read-only. There is no `BACnetStack_RegisterCallbackSetProperty*` call anywhere in `main.rs`; the stack declines every write without consulting the application. |
-| Typing `up`/`down`/`h`/`q` does nothing | Remember to press **Enter** - see [Interactive commands are a simplification](#interactive-commands-are-a-simplification); this edition is line-buffered, not raw single-keypress like the other editions. |
+| A WriteProperty you sent is rejected | Correct behaviour - this device is read-only: WriteProperty is not enabled, so the stack answers Reject `unrecognized-service`. |
+| Typing `h`/`q`/`u`/`d` does nothing | Press **Enter** after the key - see [Interactive keys are a simplification](#interactive-keys-are-a-simplification). |
+| `Reliability` reads `open-loop` and the reading is frozen | The simulated sensor wire is broken: `CAS_EXAMPLE_TEST_SENSOR_FAULT_FILE` names a file that exists. Delete the file (or unset the variable); it is a test-only hook. |

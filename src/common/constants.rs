@@ -1,27 +1,19 @@
 // SPDX-License-Identifier: CC0-1.0
 // Public-domain example code (CC0) - see ../../LICENSE.
 
-//! cas_bacnet_stack_example_constants.rs
+//! constants.rs
 //! =========================================================================
-//! The BACnet enumeration values this example project needs.
+//! The BACnet enumeration values this example needs - the Rust edition of
+//! the C++ examples' `common/CASBACnetStackExampleConstants.h`, with the same
+//! constant names so the two diff 1:1.
 //!
-//! UNLIKE the C#/Python editions of this file, this one cannot lean on the
-//! vendored adapter for most of these values: `cas_bacnet_stack_adapters.rs`
-//! is a pure FFI binding layer (function signatures only) and defines **no**
-//! `OBJECT_TYPE_*` / `PROPERTY_IDENTIFIER_*` / `SERVICES_SUPPORTED_*`
-//! constants at all - the C# adapter's `CASBACnetStackAdapter.cs` and
-//! Python's dict-based lookups both have an "Enumerations" section the Rust
-//! generator does not (yet) emit. So every value below is defined here, not
-//! reused from the adapter - this file is the complete set, not just the
-//! handful the C#/Python editions had to add on top of their adapters.
-//!
-//! Every value matches the BACnet standard (ANSI/ASHRAE 135) and the CAS
-//! BACnet Stack enumerations, and every constant name matches the
-//! C++/C#/Python editions of this file
-//! (`common/CASBACnetStackExampleConstants.h` in `BACnetProfileExample-B-SS-CPP`,
-//! `common/CASBACnetStackExampleConstants.cs` in `-CS`,
-//! `common/cas_bacnet_stack_example_constants.py` in `-Python`) so the
-//! languages diff 1:1. Add more as your own project needs them.
+//! The stack's Rust adapter (`cas_bacnet_stack_adapters.rs`, used in place
+//! from the submodule) also carries the header's enumerations as constants
+//! (e.g. `BACnetPropertyIdentifier::presentValue`). This file keeps the C++
+//! edition's names instead, so the Get*Property callbacks read the same in
+//! every language of the series. Every value matches the BACnet standard
+//! (ANSI/ASHRAE 135) and the CAS BACnet Stack enumerations. Add more as your
+//! own project needs them.
 //! =========================================================================
 
 // -- BACnet object types (Object_Type enumeration) --------------------------
@@ -96,12 +88,3 @@ pub const CHARACTER_STRING_ENCODING_UTF8: u8 = 0;
 // -- BACnet error codes (Error_Code enumeration) -----------------------------
 // Full list: submodules/cas-bacnet-stack/source/BACnetErrorCode.h
 pub const ERROR_CODE_INVALID_ARRAY_INDEX: u32 = 42;
-
-// -- This example's Network Port object instance -----------------------------
-// Not a BACnet enumeration value - just this example's own configuration.
-// Defined here (rather than as a `main.rs`-local `const`, as the C++/C#/
-// Python editions do) because the transport callbacks in
-// `cas_example_helper.rs` are plain `extern "C" fn` items that cannot
-// capture a `main()`-local variable (see device_state.rs's module doc) and
-// need this value at compile time to fill `out_network_port_instance`.
-pub const NETWORK_PORT_INSTANCE: u32 = 1; // "Vermilion"

@@ -1,16 +1,17 @@
-# Build the B-SS Rust example and publish a GitHub Release (binaries + metrics.json) when a
-# vX.Y.Z tag is pushed. PRs run the same build + smoke test without publishing.
+# Build the B-SS Rust example and publish a GitHub Release (the example's executables +
+# metrics.json) when a vX.Y.Z tag is pushed. PRs run the same build, smoke test and Wire Tests
+# without publishing.
 #
-# Like the C# sibling, this build has TWO stages: (1) build the native CAS BACnet Stack shared
-# library from the stack submodule's C++ source (MSBuild's ReleaseDll|x64 configuration on
-# Windows, g++ -shared on Linux - see README.md "Build the native CAS BACnet Stack library"),
-# then (2) `cargo build --release` this project and copy that native library next to its output
-# so the vendored `libloading` adapter can find it at run time.
+# Two stages: (1) build the CAS BACnet Stack shared library from the stack submodule into
+# submodules/cas-bacnet-stack/bin/ (MSBuild ReleaseDll|x64 on Windows, g++ -shared on Linux -
+# README "Build"), then (2) `cargo build --release` this project. The stack's Rust adapter is
+# compiled in place from submodules/cas-bacnet-stack/adapters/rust/ and opens the library from
+# that bin/ folder at run time (libloading).
 #
-# THIS IS, AS FAR AS THIS PROJECT IS AWARE, THE FIRST AUTOMATED CI COMPILATION GATE THE STACK'S
-# RUST ADAPTER (cas_bacnet_stack_adapters.rs, vendored into src/cas_bacnet_stack/) HAS EVER HAD.
-# Its own header comment says it was previously checked exactly once, by hand, against its own
-# standalone Cargo.toml (#1483, 2026-09-12) - not a standing gate. See AGENTS.md.
+# THE STACK LIBRARY IS NEVER RELEASED. It is built here only to compile and test the example:
+# no .dll / .so goes into any uploaded artifact or release asset (the "Package" step copies only
+# the example's own executable, metrics and docs, and then checks that; the release job checks
+# again). Users build the library from the submodule themselves (README "Build").
 #
 # The CAS BACnet Stack is a PRIVATE git submodule: the repository secret CAS_STACK_PAT must
 # hold a PAT with read access to chipkin/cas-bacnet-stack.
@@ -33,17 +34,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # windows-2022 pins the VS 2022 (v143) toolset the stack's ReleaseDll config
-          # (and the released binaries) are built with.
+          # windows-2022 pins the VS 2022 (v143) toolset the stack's ReleaseDll config is built
+          # with.
           - os: windows-2022
             artifact: BACnetProfileExampleBSSRust-windows-x64
-            exe: bacnet-profile-example-b-ss-rust.exe
-            nativelib: CASBACnetStack_x64_Release.dll
+            exe: target/release/BACnetExampleBSS.exe
             metrics: metrics-windows.json
           - os: ubuntu-latest
             artifact: BACnetProfileExampleBSSRust-linux-x64
-            exe: bacnet-profile-example-b-ss-rust
-            nativelib: libCASBACnetStack_x64_Release.so
+            exe: target/release/BACnetExampleBSS
             metrics: metrics-linux.json
     steps:
       - name: Enable git long paths (Windows)
@@ -64,18 +63,18 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build the native CAS BACnet Stack library (Windows - MSBuild ReleaseDll|x64)
+      - name: Build the CAS BACnet Stack library (Windows - MSBuild ReleaseDll|x64, into the submodule's bin/)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $msbuild = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
             -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
-          & $msbuild submodules\cas-bacnet-stack\projects\msvs\BuildCASBACnetStack.sln `
+          & $msbuild submodules\cas-bacnet-stack\projects\msvs\CASBACnetStack\CASBACnetStack.vcxproj `
             /p:Configuration=ReleaseDll /p:Platform=x64 /p:PlatformToolset=v143 /m
           if ($LASTEXITCODE -ne 0) { throw "MSBuild failed with exit code $LASTEXITCODE" }
           Get-ChildItem submodules\cas-bacnet-stack\bin\CASBACnetStack_x64_Release.dll
 
-      - name: Build the native CAS BACnet Stack library (Linux - g++ shared)
+      - name: Build the CAS BACnet Stack library (Linux - g++ shared, into the submodule's bin/)
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -86,18 +85,14 @@ jobs:
               -o submodules/cas-bacnet-stack/bin/libCASBACnetStack_x64_Release.so
           ls -la submodules/cas-bacnet-stack/bin/libCASBACnetStack_x64_Release.so
 
+      # Also the only compile gate the stack's Rust adapter has: it is compiled in place here.
       - name: cargo build --release
         shell: bash
         run: cargo build --release
 
-      - name: Copy the native library next to the Cargo output
-        shell: bash
-        run: cp "submodules/cas-bacnet-stack/bin/${{ matrix.nativelib }}" "target/release/${{ matrix.nativelib }}"
-
       - name: Smoke test + metrics (starts, binds, stays up; measures time to 'ready')
         shell: bash
         run: |
-          cd target/release
           start=$(date +%s%3N)
           ./"${{ matrix.exe }}" --port 47822 > smoke.log 2>&1 &
           PID=$!
@@ -110,17 +105,16 @@ jobs:
           if kill -0 "$PID" 2>/dev/null; then kill "$PID" 2>/dev/null || true; else echo "FAIL: device exited early"; cat smoke.log; exit 1; fi
           [ -n "$ready_ms" ] || { echo "FAIL: no 'ready' line"; cat smoke.log; exit 1; }
           cat smoke.log
-          cd - > /dev/null
-          bytes=$(stat -c %s "target/release/${{ matrix.exe }}" 2>/dev/null || wc -c < "target/release/${{ matrix.exe }}")
-          sha=$(sha256sum "target/release/${{ matrix.exe }}" | cut -c1-16)
-          stackver=$(grep -oE 'CAS BACnet Stack v[0-9.]+' "target/release/smoke.log" | head -1 | grep -oE '[0-9.]+' || true)
-          appver=$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' "target/release/smoke.log" | head -1 || true)
+          bytes=$(stat -c %s "${{ matrix.exe }}" 2>/dev/null || wc -c < "${{ matrix.exe }}")
+          sha=$(sha256sum "${{ matrix.exe }}" | cut -c1-16)
+          stackver=$(grep -oE 'CAS BACnet Stack version: [0-9.]+' smoke.log | head -1 | grep -oE '[0-9.]+$' || true)
+          appver=$(grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' smoke.log | head -1 || true)
           cat > "${{ matrix.metrics }}" <<EOF
           {
             "example": "BACnetProfileExampleBSSRust",
             "app_version": "$appver",
             "os": "${{ matrix.os }}",
-            "link_mode": "libloading-dlopen",
+            "link_mode": "libloading-runtime",
             "stack_commit": "${{ steps.stack.outputs.sha }}",
             "stack_version": "$stackver",
             "binary_bytes": $bytes,
@@ -134,16 +128,30 @@ jobs:
           cat "${{ matrix.metrics }}"
           { echo '### metrics (${{ matrix.os }})'; echo '```json'; cat "${{ matrix.metrics }}"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Package
+      # The Wire Tests (tests/README.md): discovery, the readings following the Simulation, and
+      # the Failure Modes, driven over BACnet/IP by Python peers. Python 3 standard library only.
+      - name: Wire Tests
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python3 tests/run_wire_tests.py --exe "${{ matrix.exe }}"
+
+      - name: Package (the example only - never the CAS BACnet Stack library)
         shell: bash
         run: |
           mkdir -p dist
-          cp "target/release/${{ matrix.exe }}" dist/ 2>/dev/null || true
-          cp "target/release"/*.dll dist/ 2>/dev/null || true
-          cp "target/release"/*.so dist/ 2>/dev/null || true
-          cp "${{ matrix.metrics }}" dist/
-          cp README.md TUTORIAL.md LICENSE dist/ 2>/dev/null || true
-          cp docs/PICS.md dist/ 2>/dev/null || true
+          cp "${{ matrix.exe }}" "${{ matrix.metrics }}" dist/
+          # The docs ship once, from the Linux build: the Windows checkout converts them
+          # to CRLF, so the two platforms' copies differ byte for byte and the release
+          # job's one-copy-per-name check refuses them.
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            cp README.md TUTORIAL.md LICENSE dist/
+            cp docs/PICS.md dist/
+          fi
+          # The CAS BACnet Stack is never redistributed: refuse to upload any binary of it.
+          if find dist -type f | grep -iE '\.(dll|so|so\..*|node|lib|a|pdb|exp|dylib)$'; then
+            echo "FAIL: a CAS BACnet Stack binary is in dist/ - it is never released"; exit 1
+          fi
+          ls -l dist
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -160,11 +168,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      # Every platform artifact carries the same docs (README.md, LICENSE, ...).
-      # Uploading two assets with one name makes the release action fail part-way
-      # and leaves a draft release behind (a real tagged release hit this). Flatten the
-      # artifacts into one folder with a single copy of each file name, and stop
-      # if two files share a name but differ.
+      # Every platform artifact could carry a file of the same name. Uploading two assets
+      # with one name makes the release action fail part-way and leaves a draft release
+      # behind (a real tagged release hit this). Flatten the artifacts into one folder with
+      # a single copy of each file name, and stop if two files share a name but differ.
       - name: Collect release assets (one copy of each file name)
         shell: bash
         run: |
@@ -178,6 +185,16 @@ jobs:
             fi
           done
           ls -l release
+
+      # Guard: the CAS BACnet Stack is never a release asset.
+      - name: Guard - no CAS BACnet Stack binary in the release assets
+        shell: bash
+        run: |
+          if find release -type f | grep -iE '\.(dll|so|so\..*|node|lib|a|pdb|exp|dylib)$'; then
+            echo "FAIL: a CAS BACnet Stack binary is in the release assets - it is never released"; exit 1
+          fi
+          echo "OK: no stack binary in the release assets"
+
       - uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}

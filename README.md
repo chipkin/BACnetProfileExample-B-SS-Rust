@@ -1,33 +1,32 @@
 # BACnet B-SS (Smart Sensor) - Rust example
 
 A minimal, copy-paste-friendly example showing how to implement the BACnet
-**B-SS (Smart Sensor)** device profile in Rust, using the
-[CAS BACnet Stack](https://store.chipkin.com/services/stacks/bacnet-stack). It
-listens on **BACnet/IP (UDP 47808)**, answers **ReadProperty**, and is
-discoverable via **Who-Is / I-Am**.
+**B-SS (Smart Sensor)** device profile in **Rust**, using the
+[CAS BACnet Stack](https://store.chipkin.com/services/stacks/bacnet-stack)
+through the stack's own Rust adapter. It listens on **BACnet/IP (UDP 47808)**,
+answers **ReadProperty**, and is discoverable via **Who-Is / I-Am**. Its
+readings follow a sensor **Simulation** (labelled below), and it reports a
+broken sensor the BACnet way.
 
-This is the **first Rust example** in the BACnet profile example series.
-There is no prior Rust example repo to copy structurally - this one was built
-from the C++ edition's device model and the C#/Python editions' documentation
-skeleton, with a binding mechanism new to the series in one specific way:
-Rust's `libloading` resolves the native library's symbols lazily (similar in
-spirit to the C++ edition's explicit `LoadBACnetFunctions()`, unlike C#'s
-implicit P/Invoke resolution), and every property-get callback is a
-free-standing `extern "C" fn` reading from a shared `Mutex`-guarded static,
-because Rust callback registration takes plain function pointers, not
-closures - see [TUTORIAL.md](TUTORIAL.md#why-callbacks-read-from-device_statestate)
-for why that shapes this whole example.
+This is a faithful Rust port of the reworked
+[BACnetProfileExample-B-SS-CPP](https://github.com/chipkin/BACnetProfileExample-B-SS-CPP)
+(v1.3.0): the same Device, objects, properties, Simulation, Failure Modes,
+test-only hook and command-line options, proven by the same
+[Wire Tests](#wire-tests), which cannot tell the two apart on the wire.
 
 - **[TUTORIAL.md](TUTORIAL.md)** - how to extend this example and how to review
   it for conformance. Read it when you start turning this into your own device.
 - **[docs/PICS.md](docs/PICS.md)** - the Protocol Implementation Conformance
   Statement: every object, every property, and who answers it.
 
-> **Versions:** this document describes **example v1.0.0**, built and verified
-> against the CAS BACnet Stack submodule pinned at `6.x`, at
-> **Protocol_Revision 24**, with the vendored Rust `common/` helper at
-> **v1.0.0**. Running the example prints the app and API versions - if what it
-> prints disagrees with this line, trust the program and check `CHANGELOG.md`.
+> **Versions:** this document describes **example v1.1.0**, built and verified
+> against **CAS BACnet Stack 6.0.23** (`6.x` @ `64b2cfac5`, the `ReleaseDll`
+> shared library built from the submodule, loaded at run time through the
+> stack's Rust adapter compiled in place from the submodule), at
+> **Protocol_Revision 30**, with the Rust `common/` helper at **v1.1.0** and
+> `wiretest/` at **0.7.0**. Running the example prints all three versions - if
+> what it prints disagrees with this line, trust the program and check
+> `CHANGELOG.md`.
 
 ## What is the B-SS (Smart Sensor) profile?
 
@@ -49,7 +48,7 @@ must expose all of its **required properties**. The CAS BACnet Stack
 generates most of those automatically (Object_Identifier, Object_Type,
 Status_Flags, Object_List, Protocol_*, ...); this example supplies the
 handful that are application-specific. The result is conformant for
-**Protocol_Revision 24**. [docs/PICS.md](docs/PICS.md) lists every property
+**Protocol_Revision 30**. [docs/PICS.md](docs/PICS.md) lists every property
 and who answers it.
 
 ## The device this example creates
@@ -57,11 +56,56 @@ and who answers it.
 ```
 Device 389001  "Chipkin Example B-SS"   (Vendor 389 - Chipkin Automation Systems)
     │
-    ├── Analog Input 1       "Bronze"      Present_Value  21.5     (REAL, degrees Celsius; read-only)
-    ├── Binary Input 1       "Emerald"     Present_Value  inactive (read-only)
-    ├── Multi-State Input 1  "Hot Pink"    Present_Value  1        (state 1..3; read-only)
+    ├── Analog Input 1       "Bronze"      Present_Value  21.5 -> ramps 18.0 .. 26.0  (REAL, degrees Celsius)
+    ├── Binary Input 1       "Emerald"     Present_Value  toggles every 3 s     (0 = inactive / 1 = active)
+    ├── Multi-State Input 1  "Hot Pink"    Present_Value  1 -> 2 -> 3 every 4 s (state, 1..3)
     └── Network Port 1       "Vermilion"   the BACnet/IP port     (required on every device)
 ```
+
+## The scenario: a sensor a controller reads
+
+What a B-SS is for, in one sentence, from Annex L.4.5 of ANSI/ASHRAE 135-2024:
+*"Ability to provide values for any of its BACnet objects upon request."* A
+controller or workstation (the **Peer** - any BACnet client, or the Python
+client in [`tests/`](tests/README.md)) reads the sensor and gets what it is
+measuring **now**:
+
+1. The Peer finds the sensor with **Who-Is** and reads its `Object_List`.
+2. It reads Analog Input 1 `Present_Value` - say `22.0` - and again a few
+   seconds later - `23.5`. The reading follows the (simulated) room temperature,
+   0.5 C a second. Binary Input 1 and Multi-State Input 1 change too.
+3. **Failure Mode - a broken sensor.** When the sensor wire breaks, Analog
+   Input 1 `Reliability` reads `open-loop` (4) and the **FAULT** bit of
+   `Status_Flags` is TRUE (clause 12.2.7 derives FAULT from Reliability). The
+   reading stops changing. Repair the wire and `Reliability` returns to
+   `no-fault-detected`, FAULT clears, and the reading moves again.
+4. **Failure Mode - a request it cannot serve.** Reading an object or property
+   the sensor does not have, or an array element past the end, gets the error
+   clause 15.5.1.3.1 names (`unknown-object`, `unknown-property`,
+   `invalid-array-index`); a WriteProperty gets a **Reject**
+   `unrecognized-service`, because a B-SS is read-only.
+
+### The sensor Simulation
+
+A real smart sensor samples a thermistor, a contact and a selector switch. This
+example has none of them, so it **simulates** them - non-BACnet scaffolding,
+outside the BACnet Surface, in section 2 of [`src/main.rs`](src/main.rs)
+(`sensor_simulation_tick()`, called beside `BACnetStack_Tick()`). Once a
+second:
+
+- the **temperature** (Analog Input 1) moves 0.5 C, ramping up to 26.0 and back
+  down to 18.0;
+- the **contact** (Binary Input 1) toggles every 3 s;
+- the **selector** (Multi-State Input 1) steps 1 -> 2 -> 3 -> 1 every 4 s.
+
+The **broken wire** is a test-only hook, not a feature: if the environment
+variable `CAS_EXAMPLE_TEST_SENSOR_FAULT_FILE` names a file, the wire counts as
+broken for as long as that file exists. The Wire Tests create and delete it.
+Nothing on the network can break the sensor.
+
+To port the example to hardware, replace `sensor_simulation_tick()` with your
+own sampling (on a timer or another thread - never block the BACnet callbacks
+on slow I/O), and set `Reliability` from your hardware's own diagnostics.
 
 ## What this example supports
 
@@ -102,141 +146,122 @@ Every required property of every object, and who answers it, is in
 This example **builds against the CAS BACnet Stack, which is a commercial
 Chipkin product** - it is not free or open source, and there is no
 public/trial build. The stack is referenced here as the **private** git
-submodule `submodules/cas-bacnet-stack` (tracking the `6.x` branch). Like the
-C#/Python editions (and unlike the C++ edition's default "compile the stack's
-own source straight into the executable" mode), this Rust edition links
-against a **separately built native shared library**
+submodule `submodules/cas-bacnet-stack` (tracking the `6.x` branch). The Rust
+edition loads the stack as a **shared library**
 (`CASBACnetStack_x64_Release.dll` on Windows / `libCASBACnetStack_x64_Release.so`
-on Linux) - loaded at run time via the vendored `libloading`-based Rust
-adapter, not compiled in - see
-[Build the native CAS BACnet Stack library](#build-the-native-cas-bacnet-stack-library)
-below. **To get the CAS BACnet Stack (and access to build this example),
-contact Chipkin:** <https://store.chipkin.com/services/stacks/bacnet-stack> or
-sales@chipkin.com.
+on Linux) that you build from that submodule - **this repository and its
+releases never contain it**, and never contain the stack's Rust adapter either
+(it is compiled in place from the submodule). **To get the CAS BACnet Stack
+(and access to build this example), contact Chipkin:**
+<https://store.chipkin.com/services/stacks/bacnet-stack> or sales@chipkin.com.
 
 ## What's in this repository
 
 This is a **self-contained** project. It ships:
 
-- `src/main.rs` - the example device.
-- `src/common/` - the shared Rust helper (`simple_udp.rs`, `cas_example_helper.rs`,
-  `constants.rs`, `device_state.rs`) vendored in - see `src/common/README.md`.
-- `src/cas_bacnet_stack/` - the vendored Rust FFI adapter, copied from the
-  stack submodule's `adapters/rust/` with one deliberate hand-edit
-  (`load_library()`) - see `src/cas_bacnet_stack/README.md`.
-- `Cargo.toml` - the build (edition 2021), the same on Windows and Linux.
-- `docs/PICS.md` - the conformance statement.
-- `docs/objects.json` - the input to the objects-and-properties generator.
+- `src/main.rs` - the example device, in the C++ `main.cpp`'s four sections:
+  configuration, the sensor Simulation, the `get_property_*` callbacks, and
+  `main()`.
+- `src/common/` - the Rust `common/` helper (UDP socket, BACnet/IP transport
+  callbacks, IPv4, command line and console, device state, BACnet constants).
+- `tests/` - the Wire Tests ([tests/README.md](tests/README.md)), copied
+  unchanged from the C++ edition; `wiretest/` - the series' shared Wiretest
+  Harness 0.7.0, vendored verbatim.
+- `docs/PICS.md` - the conformance statement; `docs/objects.json` - the input
+  to its objects-and-properties generator.
 - `submodules/cas-bacnet-stack/` - the **CAS BACnet Stack as a git submodule**
-  (private; requires a license - see above). Its `source/` and MSVC/CMake
-  build produce the separate native shared library this example loads at run
-  time; its `adapters/rust/` is what `src/cas_bacnet_stack/` is vendored from.
+  (private; requires a license - see above). Its Rust adapter,
+  `adapters/rust/cas_bacnet_stack_adapters.rs`, is compiled into this example
+  in place; its MSVC / g++ build produces the shared library, in its own `bin/`
+  folder.
 
 ## Prerequisites
 
-- **Rust** (`cargo --version` / `rustc --version`) - edition 2021 or later
-  toolchain (stable channel).
+- **Rust 1.70 or later** with Cargo (verified with rustc 1.99.1, MSVC host on
+  Windows). The crates (`libloading`, `once_cell`, `ctrlc`, `if-addrs`) come
+  from crates.io on the first build.
+- **To build the stack's shared library:** on Windows, Visual Studio Build
+  Tools (MSBuild, C++); on Linux, a C++17 g++.
+- **Python 3** (standard library only) to run the Wire Tests.
 - Git (to fetch the stack submodule).
-- **To build the native library** (see below): on Windows, Visual Studio 2022
-  Build Tools (MSBuild) targeting the stack's `projects/msvs/BuildCASBACnetStack.sln`;
-  on Linux, a C++17 toolchain (g++/clang++).
 
 ## Build
 
 ```bash
 git clone --recursive https://github.com/chipkin/BACnetProfileExample-B-SS-Rust.git
 cd BACnetProfileExample-B-SS-Rust
-
-cargo build --release
 ```
 
-Already cloned without `--recursive`? Run `git submodule update --init --recursive`
-first - the native-library build (below) needs the stack submodule's
-`source/`.
+Already cloned without `--recursive`? Run `git submodule update --init --recursive`.
 
-`cargo build` compiles this example and the vendored Rust adapter (a `mod`
-inside this crate, not a separate published crate) - it does **not** build
-the native CAS BACnet Stack library the adapter dlopen's at run time. That is
-a separate step (below), because it is a native C++ build, not a Cargo one.
+### 1. Build the CAS BACnet Stack library from the submodule
 
-### Build the native CAS BACnet Stack library
+The library goes into the submodule's own `bin/` folder, and the example loads
+it from there at run time. Do not copy it into this repository (it is
+gitignored, and never part of a release).
 
-The vendored adapter's `load_library()` resolves
-`CASBACnetStack_x64_Release.dll` (Windows) / `libCASBACnetStack_x64_Release.so`
-(Linux) **next to the running executable** at run time (see
-`src/cas_bacnet_stack/README.md` for exactly how, and why that differs from
-the file this was vendored from) - there is no bundled copy and no crates.io
-package for the native library. Build it once from the stack submodule, then
-copy it next to this project's build output.
-
-**Windows** - the stack's MSVC solution has a `ReleaseDll|x64` configuration
-that builds exactly this DLL, under exactly this name:
+**Windows** - the stack's MSVC project has a `ReleaseDll|x64` configuration
+that builds exactly this DLL, under exactly this name (a customer-interface
+build: no test-tool exports):
 
 ```powershell
-& "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe" `
-  submodules\cas-bacnet-stack\projects\msvs\BuildCASBACnetStack.sln `
-  /p:Configuration=ReleaseDll /p:Platform=x64
-
-copy submodules\cas-bacnet-stack\bin\CASBACnetStack_x64_Release.dll target\release\
+& "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\amd64\MSBuild.exe" `
+  submodules\cas-bacnet-stack\projects\msvs\CASBACnetStack\CASBACnetStack.vcxproj `
+  -p:Configuration=ReleaseDll -p:Platform=x64 -m
+# -> submodules\cas-bacnet-stack\bin\CASBACnetStack_x64_Release.dll
 ```
 
-(Adjust the MSBuild path to your Visual Studio / Build Tools install; `vswhere`
-or the "Developer Command Prompt for VS 2022" both resolve it for you if you
-have Visual Studio Installer set up.)
+(Adjust the MSBuild path to your Visual Studio / Build Tools install.)
 
-**Linux** - the stack does not currently ship a ready-made shared-library
-CMake target. Build one directly from the stack's own sources with g++:
+**Linux** - build the shared library straight from the stack's sources:
 
 ```bash
+mkdir -p submodules/cas-bacnet-stack/bin
 g++ -shared -fPIC -std=c++17 -O2 \
     -I submodules/cas-bacnet-stack/source \
     submodules/cas-bacnet-stack/source/*.cpp \
-    -o target/release/libCASBACnetStack_x64_Release.so
+    -o submodules/cas-bacnet-stack/bin/libCASBACnetStack_x64_Release.so
 ```
 
-Either way, **the DLL/.so must end up next to the compiled executable**
-(`target/release/` by default) - that is where `load_library()` looks first.
+Only the **Release** library is used (there is no `DebugDll` configuration).
 
-### Why only a Release build
+### 2. Build the example
 
-The vendored adapter's `load_library()` resolves
-`CASBACnetStack_x64_Release{.dll,.so,.dylib}` - the generated file this was
-copied from instead named a Debug-configuration DLL by default (see
-`src/cas_bacnet_stack/README.md` for the full explanation of that edit). The
-stack's MSVC solution only has a `ReleaseDll` configuration (see above) - so
-build and run this example against that library. `cargo build --release` also
-matches the CI workflow and the smoke test below.
+```bash
+cargo build --release
+# -> target/release/BACnetExampleBSS (.exe on Windows)
+```
 
-### Why `property_buffer_helper.rs` is here but unused
-
-`src/cas_bacnet_stack/` includes both of the adapter's files for parity with
-its expected set (see `src/cas_bacnet_stack/README.md`), but
-`property_buffer_helper.rs` packs buffer-shaped `Send*` calls
-(ReadProperty/WriteProperty/CreateObject **as a client**) that this read-only
-B-SS example never makes - a Smart Sensor only ever *answers* ReadProperty,
-it never *initiates* one. It compiles in unused (`#[allow(dead_code)]` on its
-`mod` declaration); that is a documented, deliberate choice, not an
-oversight.
+The build has no warnings. It also compiles the stack's Rust adapter, from
+`submodules/cas-bacnet-stack/adapters/rust/`, into the executable.
 
 ## Run
 
 ```bash
-cargo run --release -- --port 47821 --deviceID 12345
-# or, after `cargo build --release`, run the built executable directly:
-./target/release/bacnet-profile-example-b-ss-rust --port 47821
+./target/release/BACnetExampleBSS --port 47821 --deviceID 12345
 ```
+
+The executable loads the stack library when it starts, from
+`submodules/cas-bacnet-stack/bin/` of the checkout it was built in (the path is
+recorded at compile time). To load it from somewhere else - for example after
+moving the executable to another machine - set `CAS_BACNET_STACK_LIBRARY_PATH`
+to the library's full path (the adapter's own override). A missing library
+stops the program with `Error: failed to load the CAS BACnet Stack: ...`.
 
 Expected output:
 
 ```
-BACnet B-SS (Smart Sensor) Example - Rust v1.0.0 (common v1.0.0)
-CAS BACnet Stack v6.0.21.0
-FYI: listening on <your-ip>:47808 (broadcast <your-subnet-broadcast>)
-FYI: Device 389001 ("Chipkin Example B-SS") ready. Vendor ID 389. Type 'h' + Enter for help.
+BACnet B-SS (Smart Sensor) Example - Rust v1.1.0
+CAS BACnet Stack version: 6.0.23.0
+Common helper (common/) version: 1.1.0
+FYI: Listening for BACnet/IP on UDP port 47821 (Network Port 1).
+TX 21 bytes to <your-subnet-broadcast>:47821 (broadcast) (Network Port 1) - Unconfirmed: I-Am
+FYI: Device 12345 ("Chipkin Example B-SS") ready. Vendor ID 389. Press 'h' for help.
 ```
 
-The device listens on UDP **47808** (BACnet/IP) by default. Allow that port
-through your firewall. To use a different port, pass `--port`.
+Every BACnet frame in or out then prints one `RX` / `TX` line. The device
+listens on UDP **47808** (BACnet/IP) by default. Allow that port through your
+firewall. To use a different port, pass `--port`.
 
 ### Command-line options
 
@@ -245,27 +270,27 @@ through your firewall. To use a different port, pass `--port`.
 | `--port <n>` | `47808` | UDP port to listen on (BACnet/IP). |
 | `--deviceID <n>` | `389001` | The device's BACnet instance number (BACnet requires this to be configurable). |
 | `--help`, `-h` | - | Show usage and exit. |
-| `--version` | - | Print the example and stack versions, then exit. |
+| `--version` | - | Print the example, stack and `common/` versions, then exit. |
 
-Hand-rolled parsing (`src/main.rs`'s `parse_args()`) - no `clap` dependency;
-see AGENTS.md for why.
+An invalid `--port` or `--deviceID` prints a warning and the default is used.
 
 ### Interactive commands
 
-While the example runs, type a command and press **Enter** (this edition is
-line-buffered, not raw single-keypress - see
-[TUTORIAL.md](TUTORIAL.md#interactive-commands-are-a-simplification) for why):
+On a terminal, press the key and then **Enter** (the C++ edition reads single
+raw key presses - Rust's standard library cannot switch the terminal out of
+line mode; see [TUTORIAL.md](TUTORIAL.md#interactive-keys-are-a-simplification)):
 
-| Command | Action |
-|---------|--------|
+| Key | Action |
+|-----|--------|
 | `h` | Show the version information and this command list. |
 | `q` | Quit. |
-| `up` | Increase Analog Input 1 (`Bronze`) by 1.1. |
-| `down` | Decrease Analog Input 1 (`Bronze`) by 1.1. |
+| `u` | Nudge the simulated Analog Input 1 (`Bronze`) reading up by 1.1 (the C++ edition's up arrow). |
+| `d` | Nudge it down by 1.1 (the C++ edition's down arrow). |
 
-The up/down commands change the live `Present_Value` of the analog input, so
-a client re-reading it sees the new value. Ctrl+C also shuts the device down
-cleanly (an interactive console is not required for that).
+The Simulation carries on ramping from the nudged value, and a client
+re-reading it sees the change. Ctrl+C also shuts the device down cleanly. With
+stdin a pipe (as the Wire Tests run it), each byte is a key: a `q` written to
+it quits at once.
 
 ## Verify
 
@@ -276,54 +301,77 @@ Use a BACnet client such as the
    instance **389001** (vendor **389**). It also broadcasts an I-Am at
    start-up.
 2. **Browse the object model** - the device shows five objects: the Device
-   (`Chipkin Example B-SS`), the three sensors, and the Network Port (`Vermilion`). Reading
-   the Device's `Object_List` returns all five.
+   (`Chipkin Example B-SS`), the three sensors, and the Network Port
+   (`Vermilion`). Reading the Device's `Object_List` returns all five.
 3. **Read the Device** - ReadProperty `389001` -> `Object_Name` returns
-   `"Chipkin Example B-SS"`; `Protocol_Revision` returns `24`; `Description` returns the
-   profile description string.
-4. **Read a sensor** - ReadProperty Analog Input `1` -> `Present_Value`
-   returns `21.5`; `Units` returns `degrees-Celsius`; `Out_Of_Service` returns
-   `false`; `Object_Name` returns `"Bronze"`. Repeat for Binary Input `1`
-   (`"Emerald"`, has `Polarity`) and Multi-State Input `1` (`"Hot Pink"`, has
-   `Number_Of_States` = 3). Every required property of every object is
-   readable.
+   `"Chipkin Example B-SS"`; `Protocol_Revision` returns `30`; `Description`
+   returns the profile description string.
+4. **Read a sensor** - ReadProperty Analog Input `1` -> `Present_Value` returns
+   the current simulated temperature (`21.5` at start-up, then 0.5 higher each
+   second); read it again and it has moved. `Units` returns `degrees-Celsius`;
+   `Reliability` returns `no-fault-detected`; `Status_Flags` returns all FALSE;
+   `Out_Of_Service` returns `false`; `Object_Name` returns `"Bronze"`. Repeat
+   for Binary Input `1` (`"Emerald"`, has `Polarity`) and Multi-State Input `1`
+   (`"Hot Pink"`, has `Number_Of_States` = 3). Every required property of every
+   object is readable.
 5. **Confirm the profile boundary** - a **WriteProperty** to any object is
    rejected. That is correct: a B-SS Smart Sensor is read-only.
 
-For a property-by-property review against the conformance statement, see
-[TUTORIAL.md](TUTORIAL.md).
+## Wire Tests
 
-## How the Rust binding differs from the C++/C#/Python editions
+The checks above, automated: a Python BACnet client (the Peer) drives the
+running example over BACnet/IP from outside it. Python 3 standard library only.
+The scripts are the C++ edition's `tests/`, **unchanged**; the Rust build is a
+single executable, so `--exe` points them at it.
 
-If you have read a sibling example, the object model and callback shapes are
-identical - this section is only about what is mechanically different
-because Rust talks to the stack through `libloading` and plain function
-pointers. See `src/common/CHANGELOG.md` for the full list; the highlights:
+| Script | What it proves |
+|---|---|
+| `discovery_test.py` | Who-Is, the Device's `Object_List`, then for every object its `Property_List` and a ReadProperty of every property it lists - every read comes back as a value. |
+| `sensing_test.py` | **The Profile Function.** Reads the three sensors again and again for 12 s; the readings follow the Simulation (0.5 C steps, a toggle every 3 s, states in order). Fails against a sensor that serves constants. |
+| `failure_modes_test.py` | **The Failure Modes.** Breaks the simulated sensor wire: `Reliability` `open-loop`, `Status_Flags` FAULT, a frozen reading; repairs it: all clear, the reading moves. Then the errors for an unknown object / property / array index, and the Reject for a WriteProperty. |
 
-- **Lazy `libloading` resolution, not `LoadBACnetFunctions()` or implicit
-  P/Invoke.** The vendored adapter's `once_cell::sync::Lazy<libloading::Library>`
-  resolves the native library on the first `bacnet::` call - `main.rs` treats
-  that first call (inside `print_version()`) as the load check, wrapped in
-  `std::panic::catch_unwind` because a failed load panics rather than
-  returning a `Result` (see `src/cas_bacnet_stack/README.md`).
-- **No enumeration constants in the adapter.** Unlike the C#/Python editions
-  (which reuse most BACnet enumeration values directly from their adapter),
-  `cas_bacnet_stack_adapters.rs` is a pure FFI binding surface with zero
-  `OBJECT_TYPE_*`/`PROPERTY_IDENTIFIER_*` constants - every one is defined in
-  `src/common/constants.rs` instead.
-- **Plain function pointers, not closures.** `BACnetStack_RegisterCallbackGetProperty*`
-  takes `Option<extern "C" fn(...)>`. Every callback is a free-standing item
-  reading from `common::device_state::STATE`, a
-  `once_cell::sync::Lazy<Mutex<DeviceState>>` - see
-  [TUTORIAL.md](TUTORIAL.md#why-callbacks-read-from-device_statestate).
-- **Explicit panic-safety wrapping.** Every callback wraps its body in
-  `std::panic::catch_unwind` - an unguarded panic unwinding across an
-  `extern "C" fn` into the native stack is undefined behavior, and this
-  stack's Rust adapter has no CI-verified track record beyond a single manual
-  check (see `src/cas_bacnet_stack/README.md`).
-- **Raw pointers, matching the native ABI 1:1** - same as the C# edition's
-  raw-pointer delegates. Every pointer-touching function is `unsafe` at the
-  point of use.
+Run them all after the build:
+
+```bash
+python tests/run_wire_tests.py --exe target/release/BACnetExampleBSS --port 47821      # Linux
+python tests/run_wire_tests.py --exe target\release\BACnetExampleBSS.exe --port 47821  # Windows
+```
+
+(`--exe` is needed: the tests' default is the C++ edition's `build/` folder,
+and Cargo builds into `target/release/`.) It ends with `ALL WIRE TESTS PASSED`
+(exit 0); about 40 seconds. [tests/README.md](tests/README.md) says what each
+check proves. **Verified on Windows only** (3 runs in a row, 36/36 checks
+each, no `[RETRY]` lines); this port has not been run on Linux. CI
+(`.github/workflows/release.yml`) runs them on Linux.
+
+## How the Rust binding works
+
+If you have read the C++ edition, the object model and callback shapes are the
+same; this section is only about what is mechanically different in Rust.
+
+- **The stack's Rust adapter, in place.** `src/main.rs` compiles
+  `submodules/cas-bacnet-stack/adapters/rust/cas_bacnet_stack_adapters.rs` as
+  a module (`#[path = ...] mod cas_bacnet_stack_adapters;`). The stack
+  generates that file from its C header (`ci_scripts/generate-rust-adapter.js`);
+  nothing from the stack is copied into this repository.
+- **Loaded at run time.** The adapter opens the shared library with
+  `libloading` and looks up each `BACnetStack_*` symbol at its first call. Every
+  binding returns `Result` (an `Err` means the symbol was not found).
+  `load_bacnet_functions()` in `src/main.rs` is the Rust edition's
+  `LoadBACnetFunctions()`: it points the adapter at the submodule's `bin/` and
+  makes the first call, before `--version` or anything else.
+- **Plain function pointers.** `BACnetStack_RegisterCallback*()` takes an
+  `extern "C" fn`, not a closure, so every callback is a free-standing function
+  that reads the device's state from one static
+  (`src/common/device_state.rs`) instead of the C++ edition's `g_*` globals.
+- **No panic crosses into C.** Every callback body runs inside
+  `std::panic::catch_unwind` and declines if it panics.
+- **A standard-library transport.** `src/common/simple_udp.rs` owns the UDP
+  socket (`std::net::UdpSocket`, non-blocking); the stack pulls one datagram
+  per receive callback, as in every edition.
+
+One stack-adapter defect is worked around in this example's own code, marked
+in place - see [TODO.md](TODO.md).
 
 ## The BACnet profile example series
 
@@ -427,7 +475,6 @@ Client-side profiles.
 - **CAS BACnet Explorer** - client for testing this device:
   <https://store.chipkin.com/products/tools/cas-bacnet-explorer>.
 - **Shared helper used by this example** - [`src/common/README.md`](src/common/README.md).
-- **Vendored adapter notes** - [`src/cas_bacnet_stack/README.md`](src/cas_bacnet_stack/README.md).
 
 See also [TUTORIAL.md](TUTORIAL.md), [docs/PICS.md](docs/PICS.md),
-[CHANGELOG.md](CHANGELOG.md), and [AGENTS.md](AGENTS.md).
+[CHANGELOG.md](CHANGELOG.md), [TODO.md](TODO.md) and [AGENTS.md](AGENTS.md).

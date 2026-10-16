@@ -4,11 +4,15 @@
 // =============================================================================
 // BACnet Profile Example - B-SS (BACnet Smart Sensor) - Rust
 //
-// This example shows the *minimum* needed to implement the BACnet "B-SS"
-// (Smart Sensor) device profile with the CAS BACnet Stack.
+// The Rust translation of BACnetProfileExample-B-SS-CPP's main.cpp (v1.3.0):
+// same device, same objects, same sensor Simulation, same test-only hook, same
+// command line - its Wire Tests (tests/) run unchanged against this program.
 //
-// A B-SS is "a simple sensing device with very limited resources" (ANSI/ASHRAE
-// 135, Annex L.4.5). Its only mandatory capability is:
+// "A B-SS is a simple sensing device with very limited resources." (ANSI/ASHRAE
+// 135-2024, Annex L.4.5). Its Profile Function is the one Data Sharing line of
+// that clause: "Ability to provide values for any of its BACnet objects upon
+// request" - a client reads the sensor and gets what it is measuring NOW. Its
+// only mandatory service is:
 //
 //     DS-RP-B  - respond to ReadProperty requests
 //
@@ -16,51 +20,32 @@
 // automatically by the stack) and announces itself with an unsolicited I-Am on
 // start-up.
 //
+// SIMULATION. This example has no real sensor, so section 2 below is a sensor
+// Simulation that stands in for the physical world: the temperature ramps up and
+// down, the binary input toggles and the multi-state input steps through its
+// states, all on a timer. It is NOT part of the BACnet Surface - on a real device
+// you replace sensor_simulation_tick() with your hardware sampling. The
+// Simulation also has one Failure Mode: a broken sensor wire, which this device
+// reports the BACnet way, as Reliability OPEN_LOOP and the FAULT bit of
+// Status_Flags (cl. 12.2.7, 12.2.9). A Wire Test breaks the "wire" through a
+// test-only hook (SENSOR_FAULT_FILE_VARIABLE below); nothing on the network can.
+//
 // A B-SS does NOT require WriteProperty, COV, alarms/events, scheduling, or
 // trending - so this example deliberately does NOT enable any of those. That is
 // the whole point of a profile example: implement exactly what the profile
 // asks for, nothing more.
-//
-// This is the Rust edition of BACnetProfileExample-B-SS-CPP / -CS / -Python -
-// same objects, same names, same section layout, so you can diff the four side
-// by side, and the FIRST Rust example in this series. The systematic
-// difference here is the binding mechanism: Rust calls the native CAS BACnet
-// Stack library through `libloading` (the vendored adapter in
-// cas_bacnet_stack/, which does its own dlopen/GetProcAddress per call, like
-// the C++ edition's explicit LoadBACnetFunctions() step - unlike C#, where the
-// runtime resolves the library implicitly on first P/Invoke).
-//
-// THE ARCHITECTURAL CONSTRAINT THAT SHAPES THIS WHOLE FILE:
-// BACnetStack_RegisterCallbackGetProperty*() takes `Option<extern "C" fn(...)>`
-// - a plain, non-capturing function pointer, not a closure. So every
-// Get*Property callback below is a free-standing `extern "C" fn` that reads
-// device state from the `common::device_state::STATE` static (a
-// `Lazy<Mutex<DeviceState>>`) rather than from a captured local - see
-// device_state.rs's module doc for the full explanation. `main()` writes
-// through that same lock (recording the discovered IP addressing at start-up;
-// nudging the Analog Input from the interactive-command loop).
-//
-// PANIC SAFETY ACROSS THE FFI BOUNDARY. An unguarded Rust panic unwinding
-// across an `extern "C" fn` callback into the C stack is undefined behavior.
-// Every callback below wraps its body in `std::panic::catch_unwind` and
-// returns `false` (leaving `errorCode` untouched - "no opinion", the same
-// fallback a normal declining `return false` uses) on a caught panic, rather
-// than letting it propagate. This stack has no CI-verified track record for
-// Rust (its adapter carries its own "not compiled by any gate" warning - see
-// cas_bacnet_stack/README.md), so defensive handling matters more here than in
-// the other editions.
 //
 // The device exposes three read-only sensor objects plus the Network Port
 // object that every BACnet device must have. Each object is given a colour name
 // (a convention shared across this example series):
 //
 //     Device 389001          "Chipkin Example B-SS"    (instance configurable with --deviceID)
-//     Analog Input  1        "Bronze"     (REAL, degrees Celsius; starts at 21.5)
-//     Binary Input  1        "Emerald"    (active / inactive)
-//     Multi-State Input 1    "Hot Pink"   (an enumerated state, 1..3)
+//     Analog Input  1        "Bronze"     (REAL, degrees Celsius; ramps 18.0 .. 26.0)
+//     Binary Input  1        "Emerald"    (active / inactive; toggles every 3 s)
+//     Multi-State Input 1    "Hot Pink"   (an enumerated state, 1..3; steps every 4 s)
 //     Network Port 1         "Vermilion"  (the BACnet/IP port - required)
 //
-// To be a conformant BACnet device (Protocol_Revision 24) each object must
+// To be a conformant BACnet device (Protocol_Revision 30) each object must
 // expose its full set of REQUIRED properties. Most are generated by the stack
 // (Object_Identifier, Object_Type, Status_Flags, Object_List, Protocol_*).
 // Event_State is NOT generated - with no alarming configured it simply reads its
@@ -68,59 +53,86 @@
 // computes it. The handful that the application must supply are served by the
 // Get*Property callbacks below, and a few are turned on with SetPropertyEnabled.
 //
-// Interactive commands (handled at the bottom of this file): a background
-// thread reads LINE-buffered commands from stdin - h = help, q = quit,
-// up/down = nudge Analog Input 1 by +/-1.1 - see "Interactive commands are a
-// simplification" below for why this edition does not poll raw single
-// keypresses like the C++/C#/Python editions. Command line: --port <n>,
-// --deviceID <n>.
+// Interactive keys (handled by the shared helper): h = help, q = quit,
+// u / d = nudge the simulated Analog Input 1 reading by +/-1.1 (on a terminal,
+// press Enter after the key - see common/cas_example_helper.rs poll_key()).
+// Command line: --port <n>, --deviceID <n>, --help, --version.
 //
-// All the UDP/stack plumbing lives in common/ so this file can stay focused on
-// the BACnet logic.
+// WHAT IS DIFFERENT FROM THE C++ EDITION, AND WHY:
+//   - The stack is loaded at run time through the stack's own Rust adapter,
+//     compiled IN PLACE from the submodule (the `mod cas_bacnet_stack_adapters`
+//     below): `libloading`, every symbol looked up at its first call - the
+//     Rust equivalent of the C++ edition's LoadBACnetFunctions() in DLL mode.
+//   - BACnetStack_RegisterCallback*() takes a plain `extern "C" fn`, not a
+//     closure, so every callback is a free-standing function that reads the
+//     device's state from one static (common/device_state.rs) instead of the
+//     C++ edition's g_* globals.
+//   - A Rust panic must never unwind into the C stack, so every callback body
+//     runs inside std::panic::catch_unwind and declines (returns false,
+//     errorCode untouched) if it panics.
+//
+// All the UDP/stack plumbing lives in common/cas_example_helper.rs so this file
+// can stay focused on the BACnet logic.
 // =============================================================================
 
-mod cas_bacnet_stack;
+// The CAS BACnet Stack's Rust adapter, generated by the stack's
+// ci_scripts/generate-rust-adapter.js and compiled IN PLACE from the
+// submodule - never copied into this repository (its licence covers it as part
+// of the stack). It binds every export of the stack; this example calls a
+// handful, so the unused ones are allowed here rather than warned about.
+#[allow(dead_code)]
+#[path = "../submodules/cas-bacnet-stack/adapters/rust/cas_bacnet_stack_adapters.rs"]
+mod cas_bacnet_stack_adapters;
 mod common;
 
 use std::os::raw::c_char;
 use std::panic::catch_unwind;
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use cas_bacnet_stack::cas_bacnet_stack_adapters as bacnet;
-use common::cas_example_helper;
-use common::constants as c;
-use common::device_state::STATE;
+use cas_bacnet_stack_adapters as bacnet;
+use common::cas_example_helper::{self as helper, KeyCommand};
+use common::constants::*;
+use common::device_state::state;
 
 // -----------------------------------------------------------------------------
 // 1. Example + device configuration
 // -----------------------------------------------------------------------------
 const APP_NAME: &str = "BACnet B-SS (Smart Sensor) Example - Rust";
-const APP_VERSION: &str = "1.0.2";
+const APP_VERSION: &str = "1.1.0";
+
+// The device instance. BACnet requires this to be configurable, so it defaults
+// to 389001 and can be overridden on the command line with --deviceID. Keep it
+// configurable in your product: it must be unique across the internetwork.
+const DEFAULT_DEVICE_INSTANCE: u32 = 389001;
 
 // ---- Device identity: CHANGE ALL OF THIS BEFORE YOU SHIP --------------------
-// Everything in this block is read by clients and shown to the operator in
-// every discovery tool on the network. Left as-is, your product will appear on
-// a real site announcing itself as a Chipkin demo. None of it is cosmetic:
+// Everything in this block is read by clients and shown to the operator in every
+// discovery tool on the network. Left as-is, your product will appear on a real
+// site announcing itself as a Chipkin demo. None of it is cosmetic:
 // Object_Name must be unique across the BACnet internetwork, and Model_Name /
 // Vendor_Identifier are what a building operator uses to identify your device.
-// -------------------------------------------------------------------------
+//
+// This block is the ship checklist. Every constant below has a note saying what
+// to change it to; nothing here is safe to leave at its example value.
+// -----------------------------------------------------------------------------
 
 // Your BACnet Vendor Identifier. 389 = Chipkin Automation Systems; change this
-// to YOUR company's vendor ID before shipping a product. Vendor IDs are
-// assigned by ASHRAE - request one (free) at
-// https://bacnet.org/assigned-vendor-ids/. Update VENDOR_NAME below to match.
+// to YOUR company's vendor ID before shipping a product. Vendor IDs are assigned
+// by ASHRAE - request one (free) at https://bacnet.org/assigned-vendor-ids/.
+// Update VENDOR_NAME below to match.
 const VENDOR_IDENTIFIER: u32 = 389;
 
 // The Device object's Object_Name.
 //
 // THIS IS THE ONE THAT WILL BITE YOU. Object_Name must be unique across the
-// whole BACnet internetwork, and here it is a COMPILE-TIME constant. The
-// device instance is runtime-configurable via --deviceID, so it is easy to
-// ship two units, configure their instances correctly, and still have BOTH
-// announce Object_Name "Chipkin Example B-SS" - a spec violation, and a hard BTL failure.
+// whole BACnet internetwork, and here it is a COMPILE-TIME constant. The device
+// instance is runtime-configurable via --deviceID, so it is easy to ship two
+// units, configure their instances correctly, and still have BOTH announce
+// Object_Name "Chipkin Example B-SS" - a spec violation, and a hard BTL failure.
 // In a real product Object_Name must be per-unit configurable too: derive it
 // from a serial number, DIP switches, a config file, or add a --deviceName
 // argument.
@@ -129,75 +141,198 @@ const DEVICE_NAME: &str = "Chipkin Example B-SS";
 // The Device object's Description. Change it to what YOUR device actually is;
 // this string describes this tutorial.
 const DEVICE_DESCRIPTION: &str = "Chipkin CAS BACnet Stack example - B-SS (Smart Sensor) profile. \
-     Demonstrates DS-RP-B: ReadProperty plus Who-Is/I-Am with read-only sensor objects.";
+Demonstrates DS-RP-B: ReadProperty plus Who-Is/I-Am with read-only sensor objects.";
 
 // Device identity strings (read by clients, and used to populate I-Am).
+//   VENDOR_NAME - your company name; it must match VENDOR_IDENTIFIER above.
+//   MODEL_NAME  - your model designation. This is what a building operator reads
+//                 to identify your device in a discovery tool.
+// Application_Software_Version (12) is just APP_VERSION - one source of truth,
+// so it can never drift from what --version / the start-up banner prints.
+// Firmware_Revision (44) names the underlying platform/stack, not this
+// example's own version: it is built at start-up from the stack's own
+// BACnetStack_GetAPI*Version() calls (the same ones the banner's
+// "CAS BACnet Stack version" line uses) into the device state's
+// firmware_revision, right after the stack loads.
 const VENDOR_NAME: &str = "Chipkin Automation Systems";
 const MODEL_NAME: &str = "CAS BACnet Stack Example - B-SS";
-// Firmware_Revision (44) and Application_Software_Version (12) are NOT
-// consts: they must track reality, not a value someone typed once and
-// forgot. Application_Software_Version is this example's own APP_VERSION
-// (declared above) - the one source of truth also used by --version's
-// banner. Firmware_Revision names the platform underneath this app, not
-// the app itself: it is the CAS BACnet Stack's own version, computed once
-// at start-up into STATE.firmware_revision (see device_state.rs) from the
-// stack's BACnetStack_GetAPIMajorVersion/Minor/Patch/BuildVersion calls -
-// the same four calls cas_example_helper::print_version already makes for
-// the start-up banner.
 
 // The sensor objects (all instance 1) and their colour names.
 const ANALOG_INPUT_INSTANCE: u32 = 1; // "Bronze"
 const BINARY_INPUT_INSTANCE: u32 = 1; // "Emerald"
 const MULTI_STATE_INPUT_INSTANCE: u32 = 1; // "Hot Pink"
 const MULTI_STATE_INPUT_NUMBER_OF_STATES: u32 = 3;
-const MULTI_STATE_TEXT: [&str; 3] = ["On", "Off", "Auto"];
-const BINARY_INPUT_1_VALUE: u32 = 0; // inactive - the series-wide starting value
-const MULTI_STATE_INPUT_1_VALUE: u32 = 1; // state 1 ("On")
 
-// The Network Port object - every BACnet device must have one. Its instance
-// lives in common::constants::NETWORK_PORT_INSTANCE (the transport callbacks
-// need it at compile time - see cas_example_helper.rs's module doc).
+// The Network Port object - every BACnet device must have one. It represents
+// the BACnet/IP port this device communicates on.
+const NETWORK_PORT_INSTANCE: u32 = 1; // "Vermilion"
 const MAX_APDU_LENGTH: u32 = 1476; // BACnet/IP APDU length
 
+// The sensor objects' live values, the Network Port's BACnet/IP addressing and
+// Analog Input 1's Reliability live in common/device_state.rs (STATE): the
+// callbacks in section 3 only ever hand them back; section 2 (the Simulation)
+// is the only thing that changes the sensor values. On a real device your
+// hardware sampling updates them instead.
+//
+// Analog Input 1's Reliability (cl. 12.2.9). NO_FAULT_DETECTED while the sensor
+// is healthy; OPEN_LOOP while its (simulated) wire is broken. The stack builds
+// the FAULT bit of Status_Flags from this property by itself (cl. 12.2.7: FAULT
+// is "Logical TRUE (1) if the Reliability property is present and does not have
+// a value of NO_FAULT_DETECTED") - the example only has to serve it.
+const PROPERTY_IDENTIFIER_RELIABILITY: u32 = 103;
+const RELIABILITY_NO_FAULT_DETECTED: u32 = 0;
+const RELIABILITY_OPEN_LOOP: u32 = 4;
+
 // -----------------------------------------------------------------------------
-// 2. Property "get" callbacks
+// 2. The sensor Simulation (NOT part of the BACnet Surface)
+//
+// Stands in for the physical world. Once a second:
+//   - Analog Input 1 moves 0.5 C, ramping up to 26.0 and back down to 18.0
+//   - Binary Input 1 toggles every 3 s
+//   - Multi-State Input 1 steps 1 -> 2 -> 3 -> 1 every 4 s
+// and the sensor wire is checked.
+//
+// The broken wire is a TEST-ONLY hook, not a feature: when the environment
+// variable named by SENSOR_FAULT_FILE_VARIABLE names a file, the wire counts as
+// broken for as long as that file exists. A Wire Test creates and deletes the
+// file to break and repair the sensor. While the wire is broken the reading
+// freezes at its last good value (a dead wire measures nothing new) and
+// Reliability reads OPEN_LOOP; once the file is gone the reading resumes and
+// Reliability returns to NO_FAULT_DETECTED. On a real device, set Reliability
+// from your hardware's own diagnostics (an ADC reading on the rails, a sensor
+// that stopped answering, ...).
+// -----------------------------------------------------------------------------
+const SENSOR_FAULT_FILE_VARIABLE: &str = "CAS_EXAMPLE_TEST_SENSOR_FAULT_FILE";
+const ANALOG_INPUT_LOWEST: f32 = 18.0;
+const ANALOG_INPUT_HIGHEST: f32 = 26.0;
+const ANALOG_INPUT_STEP: f32 = 0.5;
+const BINARY_INPUT_TOGGLE_SECONDS: u64 = 3;
+const MULTI_STATE_INPUT_STEP_SECONDS: u64 = 4;
+
+/// The Simulation's own bookkeeping (the C++ edition's function-local
+/// statics). Created when the main loop starts.
+struct SensorSimulation {
+    sensor_fault_file: Option<PathBuf>, // read once at start-up; None = no hook
+    started: Instant,
+    last_second: u64,
+    analog_input_direction: f32,
+}
+
+impl SensorSimulation {
+    fn new(sensor_fault_file: Option<PathBuf>) -> Self {
+        SensorSimulation { sensor_fault_file, started: Instant::now(), last_second: 0, analog_input_direction: 1.0 }
+    }
+
+    fn sensor_wire_broken(&self) -> bool {
+        match &self.sensor_fault_file {
+            Some(path) => std::fs::File::open(path).is_ok(),
+            None => false,
+        }
+    }
+}
+
+fn sensor_simulation_tick(simulation: &mut SensorSimulation) {
+    let seconds_running = simulation.started.elapsed().as_secs();
+    if seconds_running == simulation.last_second {
+        return;
+    }
+    simulation.last_second = seconds_running;
+
+    let reliability =
+        if simulation.sensor_wire_broken() { RELIABILITY_OPEN_LOOP } else { RELIABILITY_NO_FAULT_DETECTED };
+    let mut device = state();
+    if reliability != device.analog_input_1_reliability {
+        device.analog_input_1_reliability = reliability;
+        let broken = reliability == RELIABILITY_OPEN_LOOP;
+        println!(
+            "Simulation: Analog Input 1 (Bronze) sensor wire {} - Reliability {}",
+            if broken { "broken" } else { "repaired" },
+            if broken { "OPEN_LOOP" } else { "NO_FAULT_DETECTED" }
+        );
+    }
+    if device.analog_input_1_reliability == RELIABILITY_NO_FAULT_DETECTED {
+        if device.analog_input_1_value >= ANALOG_INPUT_HIGHEST {
+            simulation.analog_input_direction = -1.0;
+        } else if device.analog_input_1_value <= ANALOG_INPUT_LOWEST {
+            simulation.analog_input_direction = 1.0;
+        }
+        device.analog_input_1_value += simulation.analog_input_direction * ANALOG_INPUT_STEP;
+    }
+    if seconds_running % BINARY_INPUT_TOGGLE_SECONDS == 0 {
+        device.binary_input_1_value = if device.binary_input_1_value != 0 { 0 } else { 1 };
+    }
+    if seconds_running % MULTI_STATE_INPUT_STEP_SECONDS == 0 {
+        device.multi_state_input_1_value =
+            device.multi_state_input_1_value % MULTI_STATE_INPUT_NUMBER_OF_STATES + 1;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3. Property "get" callbacks
 //
 // The stack calls these when a client reads a property. For each data type the
 // stack uses a separate callback. We return true (and fill *value) when we
 // recognise the (object, property) pair, and false otherwise.
 //
-// THE errorCode OUT-PARAMETER. Every Get callback ends with a trailing
-// errorCode pointer. The stack PRESETS it to success (84) before the call, and
-// reads it only if we return false. That gives a declining callback two
-// distinct meanings:
+// THE errorCode OUT-PARAMETER. Every Get callback ends with an error_code
+// pointer. The stack PRESETS it to success (84) before the call, and reads it
+// only if you return false. That gives a declining callback two distinct
+// meanings:
 //
-//   1. return false and LEAVE *errorCode ALONE -> "I have no opinion on this
+//   1. return false and LEAVE *error_code ALONE -> "I have no opinion on this
 //      property." The stack falls back to its own handling (see below).
-//   2. return false and SET *errorCode          -> "This read fails, with THIS
+//   2. return false and SET *error_code         -> "This read fails, with THIS
 //      BACnet error." The client gets exactly that Error-PDU.
 //
-// WHAT false-WITHOUT-AN-ERROR-CODE ACTUALLY DOES - the most important
-// paragraph in this file, and the opposite of what most people assume. It
-// does NOT reliably produce a BACnet error. The stack errors only for the
-// handful of properties it refuses to invent: Present_Value,
-// Number_Of_States, Relinquish_Default, Local_Date, Local_Time, and a Network
-// Port's APDU_Length. For EVERYTHING ELSE, a false return means the stack
-// SILENTLY SUBSTITUTES a default:
+// Option 2 is new (CAS BACnet Stack issue #974); before it, a Get callback had
+// no way to name an error at all. Do not reach for it reflexively - option 1 is
+// still the right answer most of the time, for the reason in the next paragraph.
+//
+// WHAT false-WITHOUT-AN-ERROR-CODE ACTUALLY DOES - the most important paragraph
+// in this file, and the opposite of what most people assume. It does NOT
+// reliably produce a BACnet error. The stack errors only for the handful of
+// properties it refuses to invent: Present_Value, Number_Of_States,
+// Relinquish_Default, Local_Date, Local_Time, and a Network Port's APDU_Length
+// (declining one of those reads back as Error: read-access-denied).
+// For EVERYTHING ELSE, a false return means the stack SILENTLY SUBSTITUTES a
+// default:
 //     Object_Name -> the literal string "undefined"
 //     Units       -> no-units (95)
 //     otherwise   -> a datatype zero-value
 //
-// AND THAT FALLBACK IS LORE-BEARING, WHICH IS WHY WE DO NOT "FIX" IT HERE. The
-// stack relies on the decline-and-fabricate path to answer required
-// properties the application is not expected to serve - the Device's
-// Max_APDU_Length_Accepted, APDU_Timeout and Number_Of_APDU_Retries among
-// them. Set *errorCode ONLY where THIS device knows the read is wrong. There
-// is exactly one such case below (State_Text with an out-of-range array
-// index); the catch-all `return false` at the end of each callback
-// deliberately leaves *errorCode alone.
+// AND THAT FALLBACK IS LORE-BEARING, WHICH IS WHY WE DO NOT "FIX" IT HERE.
+// It is tempting to end every callback with *error_code = unknown-property so
+// nothing is ever silently invented. That breaks the device. The stack relies on
+// the decline-and-fabricate path to answer required properties the application
+// is not expected to serve - the Device's Max_APDU_Length_Accepted, APDU_Timeout
+// and Number_Of_APDU_Retries among them. Name an error on the catch-all return
+// and those required properties start failing instead of answering.
+// So: set *error_code ONLY where THIS device knows the read is wrong. There is
+// exactly one such case below (State_Text with an out-of-range array index); the
+// catch-all `false` at the end of each callback deliberately leaves error_code
+// alone.
 //
-// ADDING AN OBJECT? See TUTORIAL.md "Add a second analog input" before you
-// do - a half-added object does NOT fail loudly (see above).
+// ADDING AN OBJECT? READ THIS FIRST.
+// These callbacks are not uniformly strict:
+//   - get_property_real / get_property_enumerated / get_property_unsigned_integer
+//     match on object type AND INSTANCE (e.g. object_instance ==
+//     ANALOG_INPUT_INSTANCE). A new instance falls through every one of them.
+//   - get_property_bool matches on TYPE ONLY, so a new instance gets
+//     Out_Of_Service for free.
+// So a half-added object does NOT fail loudly. Its Present_Value errors (that one
+// is in the list above) - but its Object_Name reads back as "undefined" and its
+// Units as no-units, with no error at all. Add two objects that way and BOTH
+// report Object_Name "undefined": duplicate object names within one device, a
+// spec violation and a hard BTL failure, which every scan tool shows you as a
+// healthy object.
+//
+// So: when you add an instance, walk EVERY callback below, then read back every
+// required property of the new object and DIFF IT against the existing one. The
+// TUTORIAL's "Add a second analog input" recipe lists the edits.
+//
+// SAFETY of the `unsafe` writes below: every pointer the stack passes (value,
+// error_code, value_element_count, encoding_type) is valid and writable for the
+// duration of the call, per the stack's documented callback contract.
 // -----------------------------------------------------------------------------
 
 /// REAL (floating point) - the Analog Input's Present_Value.
@@ -209,35 +344,33 @@ extern "C" fn get_property_real(
     value: *mut f32,
     _use_array_index: bool,
     _property_array_index: u32,
-    _error_code: *mut u32,
+    _error_code: *mut u32, // see "THE errorCode OUT-PARAMETER" above: we decline without naming an error
 ) -> bool {
     catch_unwind(|| {
-        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if device_instance == state.device_instance
-            && object_type == c::OBJECT_TYPE_ANALOG_INPUT
+        let device = state();
+        if device_instance == device.device_instance
+            && object_type == OBJECT_TYPE_ANALOG_INPUT
             && object_instance == ANALOG_INPUT_INSTANCE
-            && property_identifier == c::PROPERTY_IDENTIFIER_PRESENT_VALUE
+            && property_identifier == PROPERTY_IDENTIFIER_PRESENT_VALUE
         {
-            // ON REAL HARDWARE: return the live sensor reading here. Read it
-            // from a cached variable that your hardware updates (as
-            // state.analog_input_1_value is), NOT directly from a
-            // slow/blocking device (I2C, SPI, ADC conversion): this callback
-            // runs on the BACnetStack_Tick() call, so blocking it delays all
-            // BACnet processing. Sample the sensor on a timer/another thread
-            // and just hand back the latest value from here.
-            // SAFETY: `value` is a valid, aligned, writable f32 out-param for
-            // the duration of this call, per the stack's documented contract.
-            unsafe { *value = state.analog_input_1_value };
-            true
-        } else {
-            false
+            // ON REAL HARDWARE: return the live sensor reading here. Read it from
+            // a cached variable that your hardware updates (as
+            // analog_input_1_value is), NOT directly from a slow/blocking device
+            // (I2C, SPI, ADC conversion): this callback runs inside
+            // BACnetStack_Tick(), so blocking it delays all BACnet processing.
+            // Sample the sensor on a timer/another thread and just hand back the
+            // latest value from here.
+            unsafe { *value = device.analog_input_1_value };
+            return true;
         }
+        false
     })
     .unwrap_or(false)
 }
 
-/// ENUMERATED - the Binary Input's Present_Value (0 = inactive, 1 = active),
-/// the Analog Input's Units, and the Network Port's BACnet_IP_Mode.
+/// ENUMERATED - the Binary Input's Present_Value (0 = inactive, 1 = active) and
+/// Polarity, the Analog Input's Units and Reliability, and the Network Port's
+/// BACnet_IP_Mode.
 extern "C" fn get_property_enumerated(
     device_instance: u32,
     object_type: u16,
@@ -249,34 +382,42 @@ extern "C" fn get_property_enumerated(
     _error_code: *mut u32,
 ) -> bool {
     catch_unwind(|| {
-        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if device_instance != state.device_instance {
+        let device = state();
+        if device_instance != device.device_instance {
             return false;
         }
-        if object_type == c::OBJECT_TYPE_BINARY_INPUT && object_instance == BINARY_INPUT_INSTANCE {
-            if property_identifier == c::PROPERTY_IDENTIFIER_PRESENT_VALUE {
-                // ON REAL HARDWARE: return your cached input state here - the
-                // same rule as get_property_real above applies.
-                unsafe { *value = BINARY_INPUT_1_VALUE };
+        if object_type == OBJECT_TYPE_BINARY_INPUT && object_instance == BINARY_INPUT_INSTANCE {
+            if property_identifier == PROPERTY_IDENTIFIER_PRESENT_VALUE {
+                // ON REAL HARDWARE: return your cached input state here - the same
+                // rule as get_property_real above applies (never block this
+                // callback on slow I/O).
+                unsafe { *value = device.binary_input_1_value };
                 return true;
             }
-            if property_identifier == c::PROPERTY_IDENTIFIER_POLARITY {
-                unsafe { *value = c::POLARITY_NORMAL }; // required property of a Binary Input
+            if property_identifier == PROPERTY_IDENTIFIER_POLARITY {
+                unsafe { *value = POLARITY_NORMAL }; // required property of a Binary Input
                 return true;
             }
         }
-        if object_type == c::OBJECT_TYPE_ANALOG_INPUT
-            && object_instance == ANALOG_INPUT_INSTANCE
-            && property_identifier == c::PROPERTY_IDENTIFIER_UNITS
-        {
-            unsafe { *value = c::ENGINEERING_UNITS_DEGREES_CELSIUS };
-            return true;
+        if object_type == OBJECT_TYPE_ANALOG_INPUT && object_instance == ANALOG_INPUT_INSTANCE {
+            if property_identifier == PROPERTY_IDENTIFIER_UNITS {
+                unsafe { *value = ENGINEERING_UNITS_DEGREES_CELSIUS };
+                return true;
+            }
+            // Reliability (enabled in main()). The stack also reads it through this
+            // callback to build Status_Flags, so once enabled it must always answer:
+            // if it declines, the stack silently substitutes 0 (no-fault-detected),
+            // and the sensor reports itself healthy forever.
+            if property_identifier == PROPERTY_IDENTIFIER_RELIABILITY {
+                unsafe { *value = device.analog_input_1_reliability };
+                return true;
+            }
         }
-        if object_type == c::OBJECT_TYPE_NETWORK_PORT
-            && object_instance == c::NETWORK_PORT_INSTANCE
-            && property_identifier == c::PROPERTY_IDENTIFIER_BACNET_IP_MODE
+        if object_type == OBJECT_TYPE_NETWORK_PORT
+            && object_instance == NETWORK_PORT_INSTANCE
+            && property_identifier == PROPERTY_IDENTIFIER_BACNET_IP_MODE
         {
-            unsafe { *value = c::BACNET_IP_MODE_NORMAL }; // not foreign-device, not BBMD
+            unsafe { *value = BACNET_IP_MODE_NORMAL }; // not foreign-device, not BBMD
             return true;
         }
         false
@@ -297,48 +438,45 @@ extern "C" fn get_property_unsigned_integer(
     _error_code: *mut u32,
 ) -> bool {
     catch_unwind(|| {
-        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if device_instance != state.device_instance {
+        let device = state();
+        if device_instance != device.device_instance {
             return false;
         }
-        if object_type == c::OBJECT_TYPE_MULTI_STATE_INPUT && object_instance == MULTI_STATE_INPUT_INSTANCE {
-            if property_identifier == c::PROPERTY_IDENTIFIER_PRESENT_VALUE {
-                unsafe { *value = MULTI_STATE_INPUT_1_VALUE }; // valid range is 1..Number_Of_States
+        if object_type == OBJECT_TYPE_MULTI_STATE_INPUT && object_instance == MULTI_STATE_INPUT_INSTANCE {
+            if property_identifier == PROPERTY_IDENTIFIER_PRESENT_VALUE {
+                unsafe { *value = device.multi_state_input_1_value }; // valid range is 1..Number_Of_States
                 return true;
             }
-            if property_identifier == c::PROPERTY_IDENTIFIER_NUMBER_OF_STATES {
+            if property_identifier == PROPERTY_IDENTIFIER_NUMBER_OF_STATES {
                 unsafe { *value = MULTI_STATE_INPUT_NUMBER_OF_STATES }; // required property
                 return true;
             }
-            // State_Text is an array. The stack asks for its LENGTH here
-            // (array index 0) before reading each element via
+            // State_Text is an array. The stack asks for its LENGTH here (array
+            // index 0) before reading each element via
             // get_property_character_string.
-            if property_identifier == c::PROPERTY_IDENTIFIER_STATE_TEXT
-                && use_array_index
-                && property_array_index == 0
-            {
+            if property_identifier == PROPERTY_IDENTIFIER_STATE_TEXT && use_array_index && property_array_index == 0 {
                 unsafe { *value = MULTI_STATE_INPUT_NUMBER_OF_STATES };
                 return true;
             }
         }
-        if object_type == c::OBJECT_TYPE_DEVICE
-            && object_instance == state.device_instance
-            && property_identifier == c::PROPERTY_IDENTIFIER_VENDOR_IDENTIFIER
+        if object_type == OBJECT_TYPE_DEVICE
+            && object_instance == device.device_instance
+            && property_identifier == PROPERTY_IDENTIFIER_VENDOR_IDENTIFIER
         {
             unsafe { *value = VENDOR_IDENTIFIER };
             return true;
         }
-        if object_type == c::OBJECT_TYPE_NETWORK_PORT && object_instance == c::NETWORK_PORT_INSTANCE {
-            if property_identifier == c::PROPERTY_IDENTIFIER_APDU_LENGTH {
+        if object_type == OBJECT_TYPE_NETWORK_PORT && object_instance == NETWORK_PORT_INSTANCE {
+            if property_identifier == PROPERTY_IDENTIFIER_APDU_LENGTH {
                 unsafe { *value = MAX_APDU_LENGTH };
                 return true;
             }
-            if property_identifier == c::PROPERTY_IDENTIFIER_REFERENCE_PORT {
-                unsafe { *value = c::NETWORK_PORT_REFERENCE_PORT_NONE };
+            if property_identifier == PROPERTY_IDENTIFIER_REFERENCE_PORT {
+                unsafe { *value = NETWORK_PORT_REFERENCE_PORT_NONE };
                 return true;
             }
-            if property_identifier == c::PROPERTY_IDENTIFIER_BACNET_IP_UDP_PORT {
-                unsafe { *value = state.bacnet_ip_udp_port as u32 };
+            if property_identifier == PROPERTY_IDENTIFIER_BACNET_IP_UDP_PORT {
+                unsafe { *value = device.bacnet_ip_udp_port as u32 };
                 return true;
             }
         }
@@ -347,8 +485,8 @@ extern "C" fn get_property_unsigned_integer(
     .unwrap_or(false)
 }
 
-/// BOOLEAN - Out_Of_Service is a required property of every input object and
-/// of the Network Port. This is a read-only sensor, so nothing is ever out of
+/// BOOLEAN - Out_Of_Service is a required property of every input object and of
+/// the Network Port. This is a read-only sensor, so nothing is ever out of
 /// service: always false.
 extern "C" fn get_property_bool(
     device_instance: u32,
@@ -361,15 +499,14 @@ extern "C" fn get_property_bool(
     _error_code: *mut u32,
 ) -> bool {
     catch_unwind(|| {
-        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if device_instance != state.device_instance {
+        if device_instance != state().device_instance {
             return false;
         }
-        if property_identifier == c::PROPERTY_IDENTIFIER_OUT_OF_SERVICE
-            && (object_type == c::OBJECT_TYPE_ANALOG_INPUT
-                || object_type == c::OBJECT_TYPE_BINARY_INPUT
-                || object_type == c::OBJECT_TYPE_MULTI_STATE_INPUT
-                || object_type == c::OBJECT_TYPE_NETWORK_PORT)
+        if property_identifier == PROPERTY_IDENTIFIER_OUT_OF_SERVICE
+            && (object_type == OBJECT_TYPE_ANALOG_INPUT
+                || object_type == OBJECT_TYPE_BINARY_INPUT
+                || object_type == OBJECT_TYPE_MULTI_STATE_INPUT
+                || object_type == OBJECT_TYPE_NETWORK_PORT)
         {
             unsafe { *value = false };
             return true;
@@ -379,11 +516,11 @@ extern "C" fn get_property_bool(
     .unwrap_or(false)
 }
 
-/// OCTET STRING - the Network Port's BACnet/IP addressing. The stack cannot
-/// know the host's IP, so the application must supply IP_Address and
-/// IP_Subnet_Mask (and IP_Default_Gateway). Each is four octets. The stack
-/// also reads IP_Address (with BACnet_IP_UDP_Port) to build the port's
-/// six-octet MAC_Address.
+/// OCTET STRING - the Network Port's BACnet/IP addressing. The stack cannot know
+/// the host's IP, so the application must supply IP_Address and IP_Subnet_Mask
+/// (and IP_Default_Gateway). Each is four octets. The stack also reads
+/// IP_Address (with BACnet_IP_UDP_Port) to build the port's six-octet
+/// MAC_Address.
 extern "C" fn get_property_octet_string(
     device_instance: u32,
     object_type: u16,
@@ -397,27 +534,22 @@ extern "C" fn get_property_octet_string(
     _error_code: *mut u32,
 ) -> bool {
     catch_unwind(|| {
-        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if device_instance != state.device_instance
-            || object_type != c::OBJECT_TYPE_NETWORK_PORT
-            || object_instance != c::NETWORK_PORT_INSTANCE
+        let device = state();
+        if device_instance != device.device_instance
+            || object_type != OBJECT_TYPE_NETWORK_PORT
+            || object_instance != NETWORK_PORT_INSTANCE
             || max_element_count < 4
         {
             return false;
         }
-        let source = if property_identifier == c::PROPERTY_IDENTIFIER_IP_ADDRESS {
-            state.ip_address
-        } else if property_identifier == c::PROPERTY_IDENTIFIER_IP_SUBNET_MASK {
-            state.ip_subnet_mask
-        } else if property_identifier == c::PROPERTY_IDENTIFIER_IP_DEFAULT_GATEWAY {
-            state.ip_default_gateway
-        } else {
-            return false;
+        let source = match property_identifier {
+            PROPERTY_IDENTIFIER_IP_ADDRESS => device.ip_address,
+            PROPERTY_IDENTIFIER_IP_SUBNET_MASK => device.ip_subnet_mask,
+            PROPERTY_IDENTIFIER_IP_DEFAULT_GATEWAY => device.ip_default_gateway,
+            _ => return false,
         };
         unsafe {
-            for i in 0..4 {
-                *value.add(i) = source[i];
-            }
+            std::ptr::copy_nonoverlapping(source.as_ptr(), value, 4);
             *value_element_count = 4;
         }
         true
@@ -425,38 +557,39 @@ extern "C" fn get_property_octet_string(
     .unwrap_or(false)
 }
 
-/// Copy a `&str` into the stack's character-string buffer as UTF-8 and set
-/// the element count + encoding. SAFETY: caller guarantees `value` has room
-/// for at least `max_element_count` bytes.
-unsafe fn write_character_string(
+/// Small helper: copy a string into the stack's character-string buffer and set
+/// the element count + encoding. Returns true (so callers can `return` it).
+///
+/// SAFETY: `value` has room for `max_element_count` bytes and the other two
+/// pointers are writable (the stack's callback contract).
+unsafe fn return_character_string(
     text: &str,
     value: *mut c_char,
     value_element_count: *mut u32,
     max_element_count: u32,
     encoding_type: *mut u8,
 ) -> bool {
-    let mut bytes = text.as_bytes();
-    if bytes.len() as u32 > max_element_count {
+    let mut length = text.len();
+    if length > max_element_count as usize {
         // Truncate SILENTLY to fit the stack's buffer. max_element_count is
-        // MAX_CHARACTER_STRING_SIZE (256 in this build), and our longest
-        // string (DEVICE_DESCRIPTION) fits with room to spare - so this never
-        // trips here. But if you build with a smaller embedded buffer, that
-        // limit drops, and a long Object_Name or Description would be clipped
-        // mid-word with nothing on the wire or console to tell you. If you
-        // lengthen any served string, check it against
+        // MAX_CHARACTER_STRING_SIZE (256 in this build), and our longest string
+        // (DEVICE_DESCRIPTION) fits with room to spare - so this never trips
+        // here. But if the stack is built with STACK_OPTION_TARGET_EMBEDDED,
+        // that limit drops to 64, and a long Object_Name or Description would be
+        // clipped mid-word with nothing on the wire or console to tell you. If
+        // you lengthen any served string, check it against
         // MAX_CHARACTER_STRING_SIZE for your target, or make this truncation
         // loud.
-        bytes = &bytes[..max_element_count as usize];
+        length = max_element_count as usize;
     }
-    for (i, b) in bytes.iter().enumerate() {
-        *value.add(i) = *b as c_char;
-    }
-    *value_element_count = bytes.len() as u32;
-    *encoding_type = c::CHARACTER_STRING_ENCODING_UTF8;
+    std::ptr::copy_nonoverlapping(text.as_ptr(), value as *mut u8, length);
+    *value_element_count = length as u32;
+    *encoding_type = CHARACTER_STRING_ENCODING_UTF8;
     true
 }
 
-/// CHARACTER STRING - Object_Name for each object, and the device Description.
+/// CHARACTER STRING - Object_Name for each object, State_Text, and the Device's
+/// identity strings.
 extern "C" fn get_property_character_string(
     device_instance: u32,
     object_type: u16,
@@ -471,85 +604,67 @@ extern "C" fn get_property_character_string(
     error_code: *mut u32,
 ) -> bool {
     catch_unwind(|| {
-        let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        if device_instance != state.device_instance {
+        let device = state();
+        if device_instance != device.device_instance {
             return false;
         }
+        let answer = |text: &str| unsafe {
+            return_character_string(text, value, value_element_count, max_element_count, encoding_type)
+        };
 
-        // State_Text (optional) - one label per state of the Multi-State
-        // Input. It is a BACnet array, so the stack asks for one element at
-        // a time by index (1..Number_Of_States). Present_Value 1 -> "On",
-        // 2 -> "Off", 3 -> "Auto".
-        if object_type == c::OBJECT_TYPE_MULTI_STATE_INPUT
+        // State_Text (optional) - one label per state of the Multi-State Input. It
+        // is a BACnet array, so the stack asks for one element at a time by index
+        // (1..Number_Of_States). Present_Value 1 -> "On", 2 -> "Off", 3 -> "Auto".
+        if object_type == OBJECT_TYPE_MULTI_STATE_INPUT
             && object_instance == MULTI_STATE_INPUT_INSTANCE
-            && property_identifier == c::PROPERTY_IDENTIFIER_STATE_TEXT
+            && property_identifier == PROPERTY_IDENTIFIER_STATE_TEXT
             && use_array_index
         {
+            const STATE_TEXT: [&str; 3] = ["On", "Off", "Auto"];
             if (1..=MULTI_STATE_INPUT_NUMBER_OF_STATES).contains(&property_array_index) {
-                return unsafe {
-                    write_character_string(
-                        MULTI_STATE_TEXT[(property_array_index - 1) as usize],
-                        value,
-                        value_element_count,
-                        max_element_count,
-                        encoding_type,
-                    )
-                };
+                return answer(STATE_TEXT[(property_array_index - 1) as usize]);
             }
-            // The one place in this file where naming an error is clearly
-            // right: the client asked for State_Text[n] and this object has
-            // no element n. That is not "no opinion" - it is a wrong read,
-            // and the spec has a code for it. Without this the client would
-            // silently receive an empty string.
-            unsafe { *error_code = c::ERROR_CODE_INVALID_ARRAY_INDEX };
+            // The one place in this file where naming an error is clearly right:
+            // the client asked for State_Text[n] and this object has no element n.
+            // That is not "no opinion" - it is a wrong read, and the spec has a
+            // code for it. (At this Stack Pin the stack also checks n against the
+            // length get_property_unsigned_integer serves for index 0 and answers
+            // invalid-array-index before it gets here; this line is what still
+            // answers correctly if that length and this table ever disagree -
+            // without it the client would silently receive an empty string.)
+            unsafe { *error_code = ERROR_CODE_INVALID_ARRAY_INDEX };
             return false;
         }
 
         // Object_Name - the colour name for each object.
-        if property_identifier == c::PROPERTY_IDENTIFIER_OBJECT_NAME {
-            let name = if object_type == c::OBJECT_TYPE_DEVICE && object_instance == state.device_instance {
-                Some(DEVICE_NAME)
-            } else if object_type == c::OBJECT_TYPE_ANALOG_INPUT && object_instance == ANALOG_INPUT_INSTANCE {
-                Some("Bronze")
-            } else if object_type == c::OBJECT_TYPE_BINARY_INPUT && object_instance == BINARY_INPUT_INSTANCE {
-                Some("Emerald")
-            } else if object_type == c::OBJECT_TYPE_MULTI_STATE_INPUT
-                && object_instance == MULTI_STATE_INPUT_INSTANCE
-            {
-                Some("Hot Pink")
-            } else if object_type == c::OBJECT_TYPE_NETWORK_PORT && object_instance == c::NETWORK_PORT_INSTANCE {
-                Some("Vermilion")
-            } else {
-                None
-            };
-            if let Some(name) = name {
-                return unsafe {
-                    write_character_string(name, value, value_element_count, max_element_count, encoding_type)
-                };
+        if property_identifier == PROPERTY_IDENTIFIER_OBJECT_NAME {
+            if object_type == OBJECT_TYPE_DEVICE && object_instance == device.device_instance {
+                return answer(DEVICE_NAME);
+            }
+            if object_type == OBJECT_TYPE_ANALOG_INPUT && object_instance == ANALOG_INPUT_INSTANCE {
+                return answer("Bronze");
+            }
+            if object_type == OBJECT_TYPE_BINARY_INPUT && object_instance == BINARY_INPUT_INSTANCE {
+                return answer("Emerald");
+            }
+            if object_type == OBJECT_TYPE_MULTI_STATE_INPUT && object_instance == MULTI_STATE_INPUT_INSTANCE {
+                return answer("Hot Pink");
+            }
+            if object_type == OBJECT_TYPE_NETWORK_PORT && object_instance == NETWORK_PORT_INSTANCE {
+                return answer("Vermilion");
             }
         }
 
-        // The remaining strings are all on the Device object - its identity,
-        // read by clients and used to populate the device's I-Am / object
-        // list.
-        if object_type == c::OBJECT_TYPE_DEVICE && object_instance == state.device_instance {
-            let text = if property_identifier == c::PROPERTY_IDENTIFIER_DESCRIPTION {
-                Some(DEVICE_DESCRIPTION)
-            } else if property_identifier == c::PROPERTY_IDENTIFIER_VENDOR_NAME {
-                Some(VENDOR_NAME)
-            } else if property_identifier == c::PROPERTY_IDENTIFIER_MODEL_NAME {
-                Some(MODEL_NAME)
-            } else if property_identifier == c::PROPERTY_IDENTIFIER_FIRMWARE_REVISION {
-                Some(state.firmware_revision.as_str())
-            } else if property_identifier == c::PROPERTY_IDENTIFIER_APPLICATION_SOFTWARE_VERSION {
-                Some(APP_VERSION)
-            } else {
-                None
-            };
-            if let Some(text) = text {
-                return unsafe {
-                    write_character_string(text, value, value_element_count, max_element_count, encoding_type)
-                };
+        // The remaining strings are all on the Device object - its identity, read
+        // by clients and used to populate the device's I-Am / object list.
+        if object_type == OBJECT_TYPE_DEVICE && object_instance == device.device_instance {
+            match property_identifier {
+                PROPERTY_IDENTIFIER_DESCRIPTION => return answer(DEVICE_DESCRIPTION),
+                PROPERTY_IDENTIFIER_VENDOR_NAME => return answer(VENDOR_NAME),
+                PROPERTY_IDENTIFIER_MODEL_NAME => return answer(MODEL_NAME),
+                PROPERTY_IDENTIFIER_FIRMWARE_REVISION => return answer(&device.firmware_revision),
+                PROPERTY_IDENTIFIER_APPLICATION_SOFTWARE_VERSION => return answer(APP_VERSION),
+                _ => {}
             }
         }
 
@@ -559,386 +674,290 @@ extern "C" fn get_property_character_string(
 }
 
 // -----------------------------------------------------------------------------
-// 3. Interactive commands are a simplification - see TUTORIAL.md
-// -----------------------------------------------------------------------------
-// The C++ edition polls raw console keys (including arrow-key escape
-// sequences) every millisecond in its own loop. The C# edition uses .NET's
-// built-in non-blocking Console.KeyAvailable/ReadKey. The Python edition picks
-// a platform-appropriate raw-mode poller (msvcrt on Windows, termios/tty/select
-// on POSIX). Rust's standard library has NO non-blocking single-keypress read
-// on any platform - that needs a platform-specific crate (e.g. `crossterm`),
-// which this example deliberately avoids to keep the dependency list to
-// exactly `libloading`/`once_cell`/`ctrlc` (see Cargo.toml).
-//
-// So this edition reads LINE-buffered commands instead: type a command and
-// press Enter. A background thread blocks on stdin's `read_line()` (there is
-// no portable way to make that non-blocking in std either) and forwards
-// completed commands to the main loop over an `mpsc` channel, which the main
-// loop drains without blocking (`try_recv()`) once per tick. This also means
-// there is no TTY check to skip: a background/piped run (the CI smoke test,
-// for instance) simply sees stdin hit EOF immediately, the reader thread
-// exits quietly, and the device keeps running - Ctrl+C still works via the
-// handler below.
-// -----------------------------------------------------------------------------
-
-enum Command {
-    Help,
-    Quit,
-    Up,
-    Down,
-}
-
-fn spawn_command_reader() -> mpsc::Receiver<Command> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        loop {
-            let mut line = String::new();
-            match stdin.read_line(&mut line) {
-                Ok(0) => break, // EOF - not an interactive console (or it closed)
-                Ok(_) => {
-                    let command = match line.trim().to_ascii_lowercase().as_str() {
-                        "h" | "help" => Some(Command::Help),
-                        "q" | "quit" => Some(Command::Quit),
-                        "up" | "u" => Some(Command::Up),
-                        "down" | "d" => Some(Command::Down),
-                        _ => None,
-                    };
-                    if let Some(command) = command {
-                        if tx.send(command).is_err() {
-                            break; // main loop has exited
-                        }
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    rx
-}
-
-fn print_help() {
-    cas_example_helper::print_version(APP_NAME, APP_VERSION);
-    println!("Commands (type + Enter): h = this help, q = quit, up/down = Analog Input 1 +/- 1.1");
-}
-
-// -----------------------------------------------------------------------------
 // 4. main()
 // -----------------------------------------------------------------------------
 
-fn parse_args() -> Result<(u16, u32), i32> {
-    let mut port: u16 = 47808;
-    let mut device_id: u32 = 389001;
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--help" | "-h" => {
-                println!("{APP_NAME}");
-                println!("Options:");
-                println!("  --help              Show this help and exit");
-                println!("  --version           Show version information and exit");
-                println!("  --deviceID <inst>   BACnet Device instance (0..4194302, default 389001)");
-                println!("  --port <n>          BACnet/IP UDP port to listen on (default 47808)");
-                return Err(0);
-            }
-            "--version" => {
-                // Printed by the caller once the library is confirmed loadable.
-                return Err(-1); // sentinel: "print version and exit 0"
-            }
-            "--port" => {
-                i += 1;
-                let raw = args.get(i).map(String::as_str).unwrap_or("");
-                match cas_example_helper::parse_port(raw) {
-                    Ok(v) => port = v,
-                    Err(e) => {
-                        eprintln!("Error: {e}");
-                        return Err(1);
-                    }
-                }
-            }
-            "--deviceID" => {
-                i += 1;
-                let raw = args.get(i).map(String::as_str).unwrap_or("");
-                match cas_example_helper::parse_device_id(raw) {
-                    Ok(v) => device_id = v,
-                    Err(e) => {
-                        eprintln!("Error: {e}");
-                        return Err(1);
-                    }
-                }
-            }
-            other => {
-                eprintln!("Error: unrecognized argument \"{other}\" (see --help)");
-                return Err(1);
-            }
-        }
-        i += 1;
+/// Where the CAS BACnet Stack library is loaded from: the submodule's bin/,
+/// where its build puts it (README "Build"). CAS_BACNET_STACK_LIBRARY_PATH, the
+/// adapter's own override, wins when it is set.
+fn stack_library_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("CAS_BACNET_STACK_LIBRARY_PATH") {
+        return PathBuf::from(path);
     }
-    Ok((port, device_id))
+    let file_name = if cfg!(windows) {
+        "CASBACnetStack_x64_Release.dll"
+    } else if cfg!(target_os = "macos") {
+        "libCASBACnetStack_x64_Release.dylib"
+    } else {
+        "libCASBACnetStack_x64_Release.so"
+    };
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("submodules").join("cas-bacnet-stack").join("bin").join(file_name)
 }
 
-fn main() -> std::process::ExitCode {
-    let (port, device_id, want_version_only) = match parse_args() {
-        Ok((p, d)) => (p, d, false),
-        Err(-1) => (47808, 389001, true),
-        Err(0) => return std::process::ExitCode::SUCCESS,
-        Err(_) => return std::process::ExitCode::FAILURE,
-    };
+/// Load the CAS BACnet Stack - the Rust edition's LoadBACnetFunctions().
+///
+/// The adapter opens the library at its first call, from the path in
+/// CAS_BACNET_STACK_LIBRARY_PATH (else ./bin/ under the working directory), so
+/// this sets that variable to stack_library_path() before any BACnetStack_*
+/// call. Single-threaded at this point (nothing else has started), so setting
+/// a process environment variable is safe.
+fn load_bacnet_functions() -> Result<(), String> {
+    let path = stack_library_path();
+    std::env::set_var("CAS_BACNET_STACK_LIBRARY_PATH", &path);
 
-    {
-        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        state.device_instance = device_id;
-    }
+    // WORKAROUND - ADAPTER DEFECT, NOT FILED (TODO.md): the adapter's
+    // load_library() calls `.unwrap()` on the load, so a missing or broken
+    // library PANICS inside its Lazy static on the first BACnetStack_* call,
+    // instead of returning the Err that every binding's BACnetResult promises.
+    // Open the same path here first, so a missing library is reported as an
+    // error line, like the C++ edition's, instead of a panic.
+    let probe = unsafe { libloading::Library::new(&path) }.map_err(|error| format!("{}: {error}", path.display()))?;
+    let loaded = bacnet::BACnetStack_GetAPIMajorVersion().map(|_| ()).map_err(|error| error.to_string());
+    drop(probe); // the adapter holds its own handle now
+    loaded
+}
 
-    // --- Load the CAS BACnet Stack + print version ----------------------------
-    // Unlike the C# edition (where the runtime resolves the native library
-    // implicitly on first P/Invoke), this is an explicit load step like the
-    // C++/Python editions: the first call into `bacnet::` forces the
-    // `once_cell::sync::Lazy<libloading::Library>` in
-    // cas_bacnet_stack_adapters.rs, which panics with a descriptive message if
-    // the library cannot be found (see that file's `load_library()` for the
-    // search order this vendored copy uses). Catch that panic here so a
-    // missing/mismatched native library is reported the same way the other
-    // editions report it, instead of a raw Rust panic backtrace.
-    let version_result = catch_unwind(|| {
-        cas_example_helper::print_version(APP_NAME, APP_VERSION);
-    });
-    if version_result.is_err() {
-        eprintln!("Error: failed to load the CAS BACnet Stack native library.");
-        eprintln!(
-            "Copy CASBACnetStack_x64_Release.dll (Windows) / libCASBACnetStack_x64_Release.so (Linux) \
-             next to this executable - see README.md \"Build the native CAS BACnet Stack library\"."
-        );
-        return std::process::ExitCode::FAILURE;
-    }
-    if want_version_only {
-        return std::process::ExitCode::SUCCESS;
+fn main() -> ExitCode {
+    // --- Load the CAS BACnet Stack -------------------------------------------
+    // Before any other BACnetStack_* call - even --version, which prints the
+    // loaded stack's version.
+    if let Err(error) = load_bacnet_functions() {
+        println!("Error: failed to load the CAS BACnet Stack: {error}");
+        println!("Build it from the submodule into submodules/cas-bacnet-stack/bin/ - see README.md \"Build\".");
+        return ExitCode::FAILURE;
     }
 
-    // Firmware_Revision (44) is the CAS BACnet Stack's own version, not this
-    // example's - see the comment above FIRMWARE_REVISION's old const
-    // (removed) near APP_VERSION. Compute it once here, now that the native
-    // library has definitely loaded (the print_version() call above forced
-    // that), using the same four API calls print_version() uses for the
-    // start-up banner.
-    {
-        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        state.firmware_revision = format!(
-            "{}.{}.{}.{}",
-            bacnet::BACnetStack_GetAPIMajorVersion().unwrap_or(0),
-            bacnet::BACnetStack_GetAPIMinorVersion().unwrap_or(0),
-            bacnet::BACnetStack_GetAPIPatchVersion().unwrap_or(0),
-            bacnet::BACnetStack_GetAPIBuildVersion().unwrap_or(0),
-        );
+    // Firmware_Revision (Device object property 44) - the STACK's version, not
+    // this example's own (that is Application_Software_Version / APP_VERSION).
+    // Set after the stack loads and before the Device object is ever readable.
+    state().firmware_revision = helper::stack_version();
+
+    // --- Command line + version ----------------------------------------------
+    // --help / --version print and exit, so handle them before we bind a socket.
+    let arguments: Vec<String> = std::env::args().collect();
+    if helper::handle_help_and_version_args(&arguments, APP_NAME, APP_VERSION) {
+        return ExitCode::SUCCESS;
     }
+    let port = helper::parse_port_arg(&arguments, 47808);
+    let device_instance = helper::parse_device_id_arg(&arguments, DEFAULT_DEVICE_INSTANCE);
+    state().device_instance = device_instance;
+    helper::print_version(APP_NAME, APP_VERSION);
 
     // --- Bind the BACnet/IP socket -------------------------------------------
-    if let Err(e) = cas_example_helper::setup_udp(port) {
-        eprintln!("Error: could not bind UDP port {port}: {e}");
-        eprintln!("Is another BACnet device already running on this machine? Try --port.");
-        return std::process::ExitCode::FAILURE;
+    // Tell the helper which Network Port object owns the socket it binds. The
+    // stack identifies a link by its Network Port INSTANCE, so the transport
+    // callbacks (and the start-up I-Am) have to name the one added below.
+    helper::set_network_port_instance(NETWORK_PORT_INSTANCE);
+    if !helper::setup_udp(port) {
+        return ExitCode::FAILURE;
     }
 
     // Capture the BACnet/IP addressing the Network Port object will report.
-    let local = cas_example_helper::get_local_ipv4();
     {
-        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        state.bacnet_ip_udp_port = port;
-        state.ip_address = local.address.octets();
-        state.ip_subnet_mask = local.netmask.octets();
+        let mut device = state();
+        device.bacnet_ip_udp_port = port;
+        let (mut ip_address, mut ip_subnet_mask) = ([0u8; 4], [0u8; 4]);
+        if !helper::get_local_ipv4(&mut ip_address, &mut ip_subnet_mask) {
+            println!("FYI: could not read a local IPv4 address; Network Port IP_Address will report 0.0.0.0.");
+        }
+        device.ip_address = ip_address;
+        device.ip_subnet_mask = ip_subnet_mask;
     }
-    println!("FYI: listening on {}:{port} (broadcast {})", local.address, local.broadcast);
 
-    // --- Register callbacks ---------------------------------------------------
-    // The transport + time callbacks are shared boilerplate, keyed to
-    // common::constants::NETWORK_PORT_INSTANCE.
-    cas_example_helper::register_common_callbacks();
-
-    // The property callbacks are specific to this example.
-    let ok = bacnet::BACnetStack_RegisterCallbackGetPropertyReal(Some(get_property_real)).is_ok()
+    // --- Register callbacks --------------------------------------------------
+    // The transport + time callbacks are shared boilerplate; the property
+    // callbacks are specific to this example.
+    let registered = helper::register_common_callbacks()
+        && bacnet::BACnetStack_RegisterCallbackGetPropertyReal(Some(get_property_real)).is_ok()
         && bacnet::BACnetStack_RegisterCallbackGetPropertyEnumerated(Some(get_property_enumerated)).is_ok()
-        && bacnet::BACnetStack_RegisterCallbackGetPropertyUnsignedInteger(Some(get_property_unsigned_integer))
-            .is_ok()
-        && bacnet::BACnetStack_RegisterCallbackGetPropertyCharacterString(Some(get_property_character_string))
-            .is_ok()
+        && bacnet::BACnetStack_RegisterCallbackGetPropertyUnsignedInteger(Some(get_property_unsigned_integer)).is_ok()
+        && bacnet::BACnetStack_RegisterCallbackGetPropertyCharacterString(Some(get_property_character_string)).is_ok()
         && bacnet::BACnetStack_RegisterCallbackGetPropertyBool(Some(get_property_bool)).is_ok()
         && bacnet::BACnetStack_RegisterCallbackGetPropertyOctetString(Some(get_property_octet_string)).is_ok();
-    if !ok {
-        eprintln!("Error: failed to register one or more Get*Property callbacks.");
-        return std::process::ExitCode::FAILURE;
+    if !registered {
+        println!("Error: Failed to register the CAS BACnet Stack callbacks.");
+        return ExitCode::FAILURE;
     }
 
-    // --- Create the device -----------------------------------------------------
-    if !bacnet::BACnetStack_AddDevice(device_id).unwrap_or(false) {
-        eprintln!("Error: Failed to add the Device {device_id}.");
-        return std::process::ExitCode::FAILURE;
+    // Every stack setup call returns a bool (here wrapped in the adapter's
+    // Result: Err = the symbol was not found); a real device should always check
+    // it, so this example does too.
+    let ok = |result: cas_bacnet_stack_adapters::BACnetResult<bool>| result.unwrap_or(false);
+
+    // --- Create the device ---------------------------------------------------
+    if !ok(bacnet::BACnetStack_AddDevice(device_instance)) {
+        println!("Error: Failed to add the Device {device_instance}.");
+        return ExitCode::FAILURE;
     }
 
-    // Enable ReadProperty (DS-RP-B) - the one mandatory service for B-SS. We
-    // set it explicitly to make the profile requirement obvious.
+    // Enable ReadProperty (DS-RP-B) - the one mandatory service for B-SS.
+    // We set it explicitly to make the profile requirement obvious.
     //
     // We deliberately do NOT enable WriteProperty, ReadPropertyMultiple,
-    // SubscribeCOV, or any alarm/event service: a Smart Sensor does not
-    // require them, so a faithful B-SS example leaves them off.
-    if !bacnet::BACnetStack_SetServiceEnabled(device_id, c::SERVICE_READ_PROPERTY, true).unwrap_or(false) {
-        eprintln!("Error: Failed to enable the ReadProperty service.");
-        return std::process::ExitCode::FAILURE;
+    // SubscribeCOV, or any alarm/event service: a Smart Sensor does not require
+    // them, so a faithful B-SS example leaves them off.
+    if !ok(bacnet::BACnetStack_SetServiceEnabled(device_instance, SERVICE_READ_PROPERTY, true)) {
+        println!("Error: Failed to enable the ReadProperty service.");
+        return ExitCode::FAILURE;
     }
 
     // Discovery: Who-Is/I-Am (DM-DDB-B) and Who-Has/I-Have (DM-DOB-B).
     //
     // These need enabling even though the device already ANSWERS them. The
-    // stack's service defaults are whoIs + whoHas + readProperty only - iAm
-    // and iHave are left false. Who-Is is answered and the start-up I-Am is
-    // sent regardless, because neither is gated on the bit; but
-    // Protocol_Services_Supported is emitted verbatim from that bitstring, so
+    // stack's service defaults are whoIs + whoHas + readProperty only
+    // (BACnetDBDevice.cpp) - iAm and iHave are left FALSE. Who-Is is answered and
+    // the start-up I-Am is sent regardless, because neither is gated on the bit;
+    // but Protocol_Services_Supported is emitted verbatim from that bitstring, so
     // without these calls the device DOES I-Am and I-Have while telling every
-    // client it supports neither.
-    let discovery_ok = bacnet::BACnetStack_SetServiceEnabled(device_id, c::SERVICE_WHO_IS, true).unwrap_or(false)
-        && bacnet::BACnetStack_SetServiceEnabled(device_id, c::SERVICE_I_AM, true).unwrap_or(false)
-        && bacnet::BACnetStack_SetServiceEnabled(device_id, c::SERVICE_WHO_HAS, true).unwrap_or(false)
-        && bacnet::BACnetStack_SetServiceEnabled(device_id, c::SERVICE_I_HAVE, true).unwrap_or(false);
-    if !discovery_ok {
-        eprintln!("Error: Failed to enable the discovery services (Who-Is/I-Am, Who-Has/I-Have).");
-        return std::process::ExitCode::FAILURE;
+    // client it supports neither. The README claims DM-DDB-B and DM-DOB-B; this
+    // is what makes the claim true on the wire.
+    if !ok(bacnet::BACnetStack_SetServiceEnabled(device_instance, SERVICE_WHO_IS, true))
+        || !ok(bacnet::BACnetStack_SetServiceEnabled(device_instance, SERVICE_I_AM, true))
+        || !ok(bacnet::BACnetStack_SetServiceEnabled(device_instance, SERVICE_WHO_HAS, true))
+        || !ok(bacnet::BACnetStack_SetServiceEnabled(device_instance, SERVICE_I_HAVE, true))
+    {
+        println!("Error: Failed to enable the discovery services (Who-Is/I-Am, Who-Has/I-Have).");
+        return ExitCode::FAILURE;
     }
 
-    // --- Add the read-only sensor objects ---------------------------------------
-    if !bacnet::BACnetStack_AddObject(device_id, c::OBJECT_TYPE_ANALOG_INPUT, ANALOG_INPUT_INSTANCE)
-        .unwrap_or(false)
-    {
-        eprintln!("Error: Failed to add Analog Input {ANALOG_INPUT_INSTANCE} (Bronze).");
-        return std::process::ExitCode::FAILURE;
+    // --- Add the read-only sensor objects ------------------------------------
+    if !ok(bacnet::BACnetStack_AddObject(device_instance, OBJECT_TYPE_ANALOG_INPUT, ANALOG_INPUT_INSTANCE)) {
+        println!("Error: Failed to add Analog Input {ANALOG_INPUT_INSTANCE} (Bronze).");
+        return ExitCode::FAILURE;
     }
-    if !bacnet::BACnetStack_AddObject(device_id, c::OBJECT_TYPE_BINARY_INPUT, BINARY_INPUT_INSTANCE)
-        .unwrap_or(false)
-    {
-        eprintln!("Error: Failed to add Binary Input {BINARY_INPUT_INSTANCE} (Emerald).");
-        return std::process::ExitCode::FAILURE;
+    if !ok(bacnet::BACnetStack_AddObject(device_instance, OBJECT_TYPE_BINARY_INPUT, BINARY_INPUT_INSTANCE)) {
+        println!("Error: Failed to add Binary Input {BINARY_INPUT_INSTANCE} (Emerald).");
+        return ExitCode::FAILURE;
     }
-    if !bacnet::BACnetStack_AddObject(device_id, c::OBJECT_TYPE_MULTI_STATE_INPUT, MULTI_STATE_INPUT_INSTANCE)
-        .unwrap_or(false)
-    {
-        eprintln!("Error: Failed to add Multi-State Input {MULTI_STATE_INPUT_INSTANCE} (Hot Pink).");
-        return std::process::ExitCode::FAILURE;
+    if !ok(bacnet::BACnetStack_AddObject(device_instance, OBJECT_TYPE_MULTI_STATE_INPUT, MULTI_STATE_INPUT_INSTANCE)) {
+        println!("Error: Failed to add Multi-State Input {MULTI_STATE_INPUT_INSTANCE} (Hot Pink).");
+        return ExitCode::FAILURE;
     }
 
-    // --- Add the Network Port object --------------------------------------------
-    // Every BACnet device (Protocol_Revision 17+) must have at least one
-    // Network Port object describing the port it talks on. This one is the
-    // BACnet/IP application port; it is the lowest layer, so its reference
-    // port is "none". networkNumber 0 with quality "unknown" describes a
-    // local port that has not learned its network number - the right answer
-    // for a device that is not a router and has not been told one.
-    if !bacnet::BACnetStack_AddNetworkPortObject(
-        device_id,
-        c::NETWORK_PORT_INSTANCE,
-        c::NETWORK_PORT_NETWORK_TYPE_IPV4,
-        c::NETWORK_PORT_PROTOCOL_LEVEL_BACNET_APPLICATION,
+    // --- Add the Network Port object -----------------------------------------
+    // Every BACnet device (Protocol_Revision 17+) must have at least one Network
+    // Port object describing the port it talks on. This one is the BACnet/IP
+    // application port; it is the lowest layer, so its reference port is "none".
+    // networkNumber 0 with quality "unknown" describes a local port that has not
+    // learned its network number - the right answer for a device that is not a
+    // router and has not been told one.
+    if !ok(bacnet::BACnetStack_AddNetworkPortObject(
+        device_instance,
+        NETWORK_PORT_INSTANCE,
+        NETWORK_PORT_NETWORK_TYPE_IPV4,
+        NETWORK_PORT_PROTOCOL_LEVEL_BACNET_APPLICATION,
         0, // networkNumber: not configured
-        c::NETWORK_NUMBER_QUALITY_UNKNOWN,
-        c::NETWORK_PORT_REFERENCE_PORT_NONE,
-    )
-    .unwrap_or(false)
-    {
-        eprintln!("Error: Failed to add Network Port 1 (Vermilion).");
-        return std::process::ExitCode::FAILURE;
+        NETWORK_NUMBER_QUALITY_UNKNOWN,
+        NETWORK_PORT_REFERENCE_PORT_NONE,
+    )) {
+        println!("Error: Failed to add Network Port 1 (Vermilion).");
+        return ExitCode::FAILURE;
     }
 
-    // --- Enable the OPTIONAL properties we choose to expose ---------------------
+    // --- Enable the OPTIONAL properties we choose to expose ------------------
     // The stack automatically enables an object's REQUIRED properties when the
-    // object is added - so Units, Polarity, Number_Of_States, Out_Of_Service,
-    // and the Network Port's BACnet/IP addressing are already enabled; our
-    // Get* callbacks just supply their values. Only OPTIONAL properties need
-    // SetPropertyEnabled. State_Text is optional on a Multi-State Input, so we
-    // enable it here (and serve it in get_property_character_string).
+    // object is added (AddObject / AddNetworkPortObject) - so Units, Polarity,
+    // Number_Of_States, Out_Of_Service, and the Network Port's BACnet/IP
+    // addressing are already enabled; our Get* callbacks just supply their
+    // values. Only OPTIONAL properties need SetPropertyEnabled.
     //
     // The Device's Description is optional too, and it is an easy one to get
     // wrong: serving it from a Get callback is NOT enough. The stack checks
-    // IsPropertyEnabled BEFORE it ever reaches the callbacks, and for an
-    // optional property that check falls back to "is it required?" - which is
-    // false. So a Description branch in the callback without this enable is
-    // DEAD CODE, and the client reads back Error: unknown-property.
-    if !bacnet::BACnetStack_SetPropertyEnabled(
-        device_id,
-        c::OBJECT_TYPE_DEVICE,
-        device_id,
-        c::PROPERTY_IDENTIFIER_DESCRIPTION,
+    // IsPropertyEnabled BEFORE it ever reaches the callbacks, and for an optional
+    // property that check falls back to "is it required?" - which is false. So a
+    // Description branch in the callback without this enable is DEAD CODE, and
+    // the client reads back Error: unknown-property.
+    if !ok(bacnet::BACnetStack_SetPropertyEnabled(
+        device_instance,
+        OBJECT_TYPE_DEVICE,
+        device_instance,
+        PROPERTY_IDENTIFIER_DESCRIPTION,
         true,
-    )
-    .unwrap_or(false)
-    {
-        eprintln!("Error: Failed to enable Description on the Device object.");
-        return std::process::ExitCode::FAILURE;
+    )) {
+        println!("Error: Failed to enable Description on the Device object.");
+        return ExitCode::FAILURE;
     }
-    if !bacnet::BACnetStack_SetPropertyEnabled(
-        device_id,
-        c::OBJECT_TYPE_MULTI_STATE_INPUT,
+
+    // State_Text is optional on a Multi-State Input (served in
+    // get_property_character_string).
+    if !ok(bacnet::BACnetStack_SetPropertyEnabled(
+        device_instance,
+        OBJECT_TYPE_MULTI_STATE_INPUT,
         MULTI_STATE_INPUT_INSTANCE,
-        c::PROPERTY_IDENTIFIER_STATE_TEXT,
+        PROPERTY_IDENTIFIER_STATE_TEXT,
         true,
-    )
-    .unwrap_or(false)
-    {
-        eprintln!("Error: Failed to enable State_Text on Multi-State Input 1 (Hot Pink).");
-        return std::process::ExitCode::FAILURE;
+    )) {
+        println!("Error: Failed to enable State_Text on Multi-State Input 1 (Hot Pink).");
+        return ExitCode::FAILURE;
     }
+
+    // Reliability is optional on an Analog Input; it is how a sensor says its
+    // reading cannot be trusted. Enabling it also gives the FAULT bit of
+    // Status_Flags its meaning - the stack derives that bit from it.
+    if !ok(bacnet::BACnetStack_SetPropertyEnabled(
+        device_instance,
+        OBJECT_TYPE_ANALOG_INPUT,
+        ANALOG_INPUT_INSTANCE,
+        PROPERTY_IDENTIFIER_RELIABILITY,
+        true,
+    )) {
+        println!("Error: Failed to enable Reliability on Analog Input 1 (Bronze).");
+        return ExitCode::FAILURE;
+    }
+
+    // The Simulation's test-only broken-wire hook (section 2).
+    let sensor_fault_file =
+        std::env::var_os(SENSOR_FAULT_FILE_VARIABLE).filter(|value| !value.is_empty()).map(PathBuf::from);
 
     // Who-Is is answered automatically. The spec also requires a device to
-    // announce itself on start-up, so broadcast an unsolicited I-Am now (to
-    // the local subnet broadcast - the Network Port's own network).
-    if !cas_example_helper::send_i_am(device_id, port) {
-        eprintln!("Error: SendIAm failed.");
-        return std::process::ExitCode::FAILURE;
-    }
+    // announce itself on start-up, so broadcast an unsolicited I-Am now (to the
+    // local subnet broadcast - the Network Port's own network).
+    helper::send_i_am(device_instance);
 
-    println!("FYI: Device {device_id} (\"{DEVICE_NAME}\") ready. Vendor ID {VENDOR_IDENTIFIER}. Type 'h' + Enter for help.");
+    println!(
+        "FYI: Device {device_instance} (\"{DEVICE_NAME}\") ready. Vendor ID {VENDOR_IDENTIFIER}. Press 'h' for help."
+    );
 
-    // --- Graceful Ctrl+C shutdown ------------------------------------------------
+    // Ctrl+C stops the loop below, so the socket is closed the same way 'q'
+    // closes it.
     let running = Arc::new(AtomicBool::new(true));
     {
         let running = Arc::clone(&running);
-        // ctrlc is the simplest reliable cross-platform SIGINT/Ctrl+C hook
-        // available without hand-rolling per-OS signal handling (POSIX
-        // sigaction vs. Windows SetConsoleCtrlHandler) - see Cargo.toml.
-        ctrlc::set_handler(move || {
-            running.store(false, Ordering::SeqCst); // handle it ourselves instead of the process dying mid-tick
-        })
-        .expect("failed to install the Ctrl+C handler");
+        if ctrlc::set_handler(move || running.store(false, Ordering::SeqCst)).is_err() {
+            println!("FYI: could not install the Ctrl+C handler; press 'q' to quit.");
+        }
     }
 
-    let commands = spawn_command_reader();
-
-    // --- Run the stack -------------------------------------------------------------
+    // --- Run the stack -------------------------------------------------------
     // BACnetStack_Tick() processes incoming messages and timers. Call it
-    // continuously, and drain any completed interactive command. The stack is
-    // single-threaded by contract - everything that touches it happens on this
-    // one loop; the reader thread only ever sends completed Command values
-    // over the channel, never calls into the stack itself.
+    // continuously, step the sensor Simulation beside it, and poll the keyboard
+    // for interactive commands. Everything that touches the stack happens on
+    // this one thread.
+    let mut simulation = SensorSimulation::new(sensor_fault_file);
     while running.load(Ordering::SeqCst) {
         let _ = bacnet::BACnetStack_Tick();
+        sensor_simulation_tick(&mut simulation);
 
-        match commands.try_recv() {
-            Ok(Command::Help) => print_help(),
-            Ok(Command::Quit) => running.store(false, Ordering::SeqCst),
-            Ok(Command::Up) => {
-                let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                state.analog_input_1_value += 1.1;
-                println!("Analog Input 1 (Bronze) = {:.1} C", state.analog_input_1_value);
+        match helper::poll_key() {
+            KeyCommand::Help => helper::print_help(APP_NAME, APP_VERSION),
+            KeyCommand::Quit => running.store(false, Ordering::SeqCst),
+            KeyCommand::ArrowUp => {
+                let mut device = state();
+                device.analog_input_1_value += 1.1;
+                println!("Analog Input 1 (Bronze) = {:.1} C", device.analog_input_1_value);
             }
-            Ok(Command::Down) => {
-                let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-                state.analog_input_1_value -= 1.1;
-                println!("Analog Input 1 (Bronze) = {:.1} C", state.analog_input_1_value);
+            KeyCommand::ArrowDown => {
+                let mut device = state();
+                device.analog_input_1_value -= 1.1;
+                println!("Analog Input 1 (Bronze) = {:.1} C", device.analog_input_1_value);
             }
-            Err(_) => {} // nothing waiting this tick
+            KeyCommand::None => {}
         }
 
         std::thread::sleep(Duration::from_millis(1)); // be a good citizen, don't spin the CPU
     }
 
-    cas_example_helper::shutdown_udp();
-    println!("FYI: stopped.");
-    std::process::ExitCode::SUCCESS
+    helper::restore_input();
+    helper::shutdown_udp();
+    ExitCode::SUCCESS
 }

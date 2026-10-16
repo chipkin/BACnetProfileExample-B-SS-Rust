@@ -1,12 +1,26 @@
+# Cargo build output (README "Build": cargo build --release -> target/release/BACnetExampleBSS[.exe])
 /target
 Cargo.lock.bak
-*.log
-*.pdb
 
-# The native CAS BACnet Stack library, built locally per README.md - never commit a binary
-# artifact of a separately licensed product.
-CASBACnetStack_x64_Release.dll
-CASBACnetStack_x64_Debug.dll
-libCASBACnetStack_x64_Release.so
-libCASBACnetStack_x64_Debug.so
-libCASBACnetStack_x64_Release.dylib
+# The CAS BACnet Stack library is never committed (and never released): build it
+# from the submodule into submodules/cas-bacnet-stack/bin/ (README "Build").
+*.dll
+*.so
+*.so.*
+*.dylib
+*.lib
+*.a
+*.exp
+*.pdb
+*.node
+
+# Wire Test / smoke-test leftovers
+*.log
+__pycache__/
+
+# Editors/OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

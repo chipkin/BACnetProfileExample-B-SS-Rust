@@ -1,22 +1,29 @@
 [package]
 name = "bacnet-profile-example-b-ss-rust"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 description = "BACnet B-SS (Smart Sensor) profile example - Rust, built on the CAS BACnet Stack"
 license = "CC0-1.0"
 publish = false
 
+# The executable is named BACnetExampleBSS, like the C++ edition's, so the Wire Tests
+# (tests/) and the docs name the same program in every language:
+# target/release/BACnetExampleBSS[.exe].
 [[bin]]
-name = "bacnet-profile-example-b-ss-rust"
+name = "BACnetExampleBSS"
 path = "src/main.rs"
 
-# Same dependency set the vendored adapter's own Cargo.toml
-# (submodules/cas-bacnet-stack/adapters/rust/Cargo.toml) pins - matched here rather than
-# re-derived, so a version skew shows up as one number to update in one place.
 [dependencies]
+# libloading + once_cell: what the CAS BACnet Stack's Rust adapter needs. The adapter is
+# compiled IN PLACE from submodules/cas-bacnet-stack/adapters/rust/ (src/main.rs, `mod
+# cas_bacnet_stack_adapters`); these match the versions its own Cargo.toml pins there.
 libloading = "0.8"
 once_cell = "1"
+# Ctrl+C stops the device cleanly (POSIX signals and Windows console events alike).
 ctrlc = "3"
+# The primary interface's real subnet mask (common/cas_example_helper.rs get_local_ipv4):
+# Rust's standard library cannot enumerate interfaces.
+if-addrs = "0.15"
 
 [profile.release]
 opt-level = 2

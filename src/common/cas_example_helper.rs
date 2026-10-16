@@ -4,20 +4,26 @@
 //! cas_example_helper.rs
 //! =========================================================================
 //! Shared plumbing for the BACnet examples - the Rust edition of the C++
-//! examples' `common/CASExampleHelper.{h,cpp}` (and the C#/Python editions'
-//! `common/CASExampleHelper.cs` / `common/cas_example_helper.py`), same
-//! responsibilities, same names:
+//! examples' `common/CASExampleHelper.{h,cpp}`. It follows the C++ helper's
+//! conventions (C++ `common/` 3.4.0, BACnetProfileExample-B-SS-CPP v1.3.0):
+//! the same `--help` / `--version` text, the same `--port` / `--deviceID`
+//! parsing (an invalid value prints a warning and the default is used), the
+//! same one-line `RX` / `TX` console summary of every BACnet frame, and the
+//! same broadcast rules in the send callback.
 //!
+//!   - `setup_udp()` / `shutdown_udp()` - the one BACnet/IP socket.
+//!   - `set_network_port_instance()` - which Network Port object owns it.
 //!   - `register_common_callbacks()` - the three transport/time callbacks
 //!     every example needs (receive, send, system time). This is where the
 //!     6-byte IPv4 connection string lives: 4 IP octets then the port in
 //!     BIG-endian byte order - written here ONCE so no example re-derives
 //!     it.
-//!   - `send_i_am()` - the unsolicited I-Am every example transmits on
-//!     start-up.
-//!   - `get_local_ipv4()` - the primary interface's address/netmask/
-//!     broadcast (the OS-level plumbing the Network Port object reports).
-//!   - CLI helpers (`--deviceID`/`--port` parsing) + `print_version()`.
+//!   - `send_i_am()` - the unsolicited I-Am every example sends on start-up.
+//!   - `get_local_ipv4()` - the primary interface's address and netmask (what
+//!     the Network Port object reports).
+//!   - the command line and the console: `handle_help_and_version_args()`,
+//!     `parse_port_arg()`, `parse_device_id_arg()`, `print_version()`,
+//!     `print_help()`, `poll_key()`.
 //!
 //! The stack PULLS datagrams: its receive callback asks for one queued
 //! datagram per call and the stack never touches the socket. The
@@ -26,119 +32,139 @@
 //!
 //! PLAIN FUNCTION POINTERS, NOT CLOSURES. `BACnetStack_RegisterCallback*`
 //! takes `Option<extern "C" fn(...)>` - a bare, non-capturing function
-//! pointer. The three callbacks below (`on_receive`, `on_send`,
-//! `on_get_system_time`) are therefore free-standing `extern "C" fn` items,
-//! not closures over `register_common_callbacks()`'s own locals, and they
-//! reach the one UDP socket and the Network Port instance through the
-//! module-level statics below - the same pattern `device_state.rs`
-//! documents for the property callbacks in `main.rs`.
+//! pointer. The three callbacks below are therefore free-standing
+//! `extern "C" fn` items, and they reach the socket, the bound port and the
+//! Network Port instance through the module-level statics below - the same
+//! pattern `device_state.rs` documents for the property callbacks.
 //!
 //! PANIC SAFETY. Each callback wraps its body in `catch_unwind` and returns
-//! the "did nothing" value (0 for the transport callbacks) on a caught
-//! panic, rather than letting it unwind across the `extern "C"` boundary
-//! into the native stack - undefined behaviour otherwise. See AGENTS.md.
-//!
-//! PORT-KEYED TRANSPORT (this example's stack pin, branch `6.x`). A link is
-//! identified by the Network Port object's INSTANCE, not by a
-//! transport-type enumeration: `BACnetStack_RegisterCallbackReceiveMessageForPort`
-//! / `BACnetStack_RegisterCallbackSendMessageForPort` take/report a
-//! `networkPortInstance`, and `BACnetStack_SendIAm`'s fourth argument is
-//! that same instance. This example has exactly one Network Port
-//! (`constants::NETWORK_PORT_INSTANCE`, "Vermilion"), so every call below
-//! names it directly rather than looping over a port table.
+//! the "did nothing" value (0) on a caught panic, rather than letting it
+//! unwind across the `extern "C"` boundary into the native stack - undefined
+//! behaviour otherwise. See AGENTS.md.
 //! =========================================================================
 
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::panic::catch_unwind;
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::mpsc;
 use std::sync::Mutex;
 
-use once_cell::sync::Lazy;
+use once_cell::sync::{Lazy, OnceCell};
 
-use crate::cas_bacnet_stack::cas_bacnet_stack_adapters as bacnet;
-use crate::common::constants;
+use crate::cas_bacnet_stack_adapters as bacnet;
 use crate::common::simple_udp::SimpleUdp;
 
 /// The version of the vendored `common/` helper itself (NOT the example's
 /// own version). Bump it whenever anything in `common/` changes, and record
-/// the change in `common/CHANGELOG.md`. Printed by `print_version()` below.
-pub const COMMON_VERSION: &str = "1.0.0";
+/// the change in `common/CHANGELOG.md`. Printed by `print_version()`.
+pub const COMMON_VERSION: &str = "1.1.0";
 
-/// The one UDP socket this example owns, reachable from the free-standing
-/// `extern "C" fn` transport callbacks below - see the module doc's "plain
-/// function pointers, not closures" note.
+/// The one UDP socket this example owns.
 static UDP: Lazy<Mutex<SimpleUdp>> = Lazy::new(|| Mutex::new(SimpleUdp::new()));
+/// The UDP port `UDP` is bound to (0 = not bound).
+static BOUND_PORT: AtomicU16 = AtomicU16::new(0);
+/// The Network Port object that owns the socket. The stack identifies a link
+/// by its Network Port INSTANCE, so the transport callbacks and the start-up
+/// I-Am have to name it. The default matches the series convention of one
+/// Network Port at instance 1.
+static NETWORK_PORT_INSTANCE: AtomicU32 = AtomicU32::new(1);
 
-/// Bind the shared UDP socket. Call once, before `register_common_callbacks`.
-pub fn setup_udp(port: u16) -> std::io::Result<()> {
-    UDP.lock().unwrap().setup(port)
+fn udp() -> std::sync::MutexGuard<'static, SimpleUdp> {
+    UDP.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Close the shared UDP socket.
-pub fn shutdown_udp() {
-    UDP.lock().unwrap().shutdown();
+/// Name the Network Port object that owns the socket `setup_udp()` binds.
+pub fn set_network_port_instance(network_port_instance: u32) {
+    NETWORK_PORT_INSTANCE.store(network_port_instance, Ordering::SeqCst);
 }
 
-// -----------------------------------------------------------------------------
-// Local IPv4 discovery
-// -----------------------------------------------------------------------------
-
-pub struct LocalIpv4 {
-    pub address: Ipv4Addr,
-    pub netmask: Ipv4Addr,
-    pub broadcast: Ipv4Addr,
-}
-
-/// The primary IPv4 interface's address, guessed netmask, and derived
-/// broadcast address. The Network Port object reports these values, and
-/// `send_i_am()` targets the derived subnet broadcast.
-///
-/// DEVIATION FROM THE C++/C# EDITIONS (matches the Python edition's own
-/// documented deviation): those use OS-specific interface enumeration
-/// (`getifaddrs` / `NetworkInterface.GetAllNetworkInterfaces`) to read the
-/// REAL subnet mask. Rust's standard library has no portable equivalent (a
-/// real one needs a third-party crate such as `if-addrs`, which this example
-/// deliberately avoids to keep the dependency list to exactly
-/// `libloading`/`once_cell`/`ctrlc` - see Cargo.toml). Instead this function
-/// opens a UDP socket "connected" to a public address (no packet is
-/// actually sent - UDP `connect()` only asks the OS to pick a local source
-/// address/route) to learn the outbound-interface IP, and ASSUMES a `/24`
-/// (255.255.255.0) netmask, which is correct on most flat home/office/lab
-/// networks but not on every network. If your subnet is not a `/24`, pass a
-/// real `IP_Address`/`IP_Subnet_Mask` into the Network Port some other way
-/// (e.g. read it from the OS's own tools, or add a `--netmask` flag) rather
-/// than trusting this function blindly in production.
-pub fn get_local_ipv4() -> LocalIpv4 {
-    let address = std::net::UdpSocket::bind("0.0.0.0:0")
-        .and_then(|probe| {
-            probe.connect(("8.8.8.8", 80))?;
-            match probe.local_addr()?.ip() {
-                std::net::IpAddr::V4(v4) => Ok(v4),
-                std::net::IpAddr::V6(_) => Ok(Ipv4Addr::LOCALHOST),
-            }
-        })
-        .unwrap_or(Ipv4Addr::LOCALHOST); // no network: loopback keeps the example runnable offline
-
-    if address.is_loopback() {
-        return LocalIpv4 {
-            address: Ipv4Addr::new(127, 0, 0, 1),
-            netmask: Ipv4Addr::new(255, 0, 0, 0),
-            broadcast: Ipv4Addr::new(127, 255, 255, 255),
-        };
+/// Bind the BACnet/IP socket on `port`. Prints the C++ helper's FYI / Error
+/// line and returns false if the port cannot be bound.
+pub fn setup_udp(port: u16) -> bool {
+    let network_port_instance = NETWORK_PORT_INSTANCE.load(Ordering::SeqCst);
+    if udp().connect(port).is_err() {
+        println!("Error: Failed to bind UDP port {port} (Network Port {network_port_instance}).");
+        return false;
     }
+    BOUND_PORT.store(port, Ordering::SeqCst);
+    println!("FYI: Listening for BACnet/IP on UDP port {port} (Network Port {network_port_instance}).");
+    true
+}
 
-    let netmask = Ipv4Addr::new(255, 255, 255, 0);
-    let ip_octets = address.octets();
-    let mask_octets = netmask.octets();
-    let broadcast_octets = [
-        ip_octets[0] | !mask_octets[0],
-        ip_octets[1] | !mask_octets[1],
-        ip_octets[2] | !mask_octets[2],
-        ip_octets[3] | !mask_octets[3],
-    ];
-    LocalIpv4 {
-        address,
-        netmask,
-        broadcast: Ipv4Addr::from(broadcast_octets),
+/// Close the socket.
+pub fn shutdown_udp() {
+    udp().disconnect();
+    BOUND_PORT.store(0, Ordering::SeqCst);
+}
+
+// -----------------------------------------------------------------------------
+// The primary IPv4 interface
+// -----------------------------------------------------------------------------
+
+/// The primary IPv4 interface's address and subnet mask, or `None`.
+///
+/// "Primary" is the interface the OS would route a packet to the internet
+/// through: a UDP socket is "connected" to a public address (no packet is
+/// sent - a UDP connect only asks the OS to pick a source address), and the
+/// netmask is then read from the interface that owns that address. (The C++
+/// helper takes the first non-loopback IPv4 adapter instead; on a host with
+/// one network the two agree.) If no interface reports the address, a /24
+/// mask is assumed. Looked up once and kept: the C++ helper asks the OS on
+/// every broadcast, but the answer does not change while the example runs.
+fn primary_ipv4() -> Option<([u8; 4], [u8; 4])> {
+    static PRIMARY: OnceCell<Option<([u8; 4], [u8; 4])>> = OnceCell::new();
+    *PRIMARY.get_or_init(|| {
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        probe.connect(("8.8.8.8", 80)).ok()?;
+        let address = match probe.local_addr().ok()?.ip() {
+            std::net::IpAddr::V4(address) => address,
+            std::net::IpAddr::V6(_) => return None,
+        };
+        if address.is_unspecified() || address.is_loopback() {
+            return None;
+        }
+        let mut netmask = Ipv4Addr::new(255, 255, 255, 0);
+        if let Ok(interfaces) = if_addrs::get_if_addrs() {
+            for interface in interfaces {
+                if let if_addrs::IfAddr::V4(v4) = interface.addr {
+                    if v4.ip == address {
+                        netmask = v4.netmask;
+                    }
+                }
+            }
+        }
+        Some((address.octets(), netmask.octets()))
+    })
+}
+
+/// Fill `ip_address` / `subnet_mask` with the primary IPv4 interface's
+/// addressing (what the Network Port object reports). Returns false, leaving
+/// both untouched, if there is none.
+pub fn get_local_ipv4(ip_address: &mut [u8; 4], subnet_mask: &mut [u8; 4]) -> bool {
+    match primary_ipv4() {
+        Some((address, netmask)) => {
+            *ip_address = address;
+            *subnet_mask = netmask;
+            true
+        }
+        None => false,
+    }
+}
+
+/// The local subnet broadcast of the primary IPv4 interface, ip | ~mask -
+/// the network the Network Port is on. The limited broadcast
+/// 255.255.255.255 if there is no interface (the C++ helper's fallback).
+fn local_broadcast_ipv4() -> [u8; 4] {
+    match primary_ipv4() {
+        Some((address, netmask)) => {
+            let mut broadcast = [0u8; 4];
+            for octet in 0..4 {
+                broadcast[octet] = address[octet] | !netmask[octet];
+            }
+            broadcast
+        }
+        None => [255, 255, 255, 255],
     }
 }
 
@@ -146,142 +172,148 @@ pub fn get_local_ipv4() -> LocalIpv4 {
 // The three common callbacks
 // -----------------------------------------------------------------------------
 
-/// The stack asks for one queued datagram per call; it never touches the
-/// socket itself. Wrapped in `catch_unwind` - see the module doc's "panic
-/// safety" note.
-extern "C" fn on_receive(
+/// The stack calls this to RECEIVE a BACnet message. Pull one datagram off
+/// the socket; if one arrived, copy it into the stack's buffer and report
+/// who sent it as a 6-octet connection string (IP[4] + port[2], big-endian).
+/// Returning 0 means "nothing to process this tick".
+extern "C" fn on_receive_message(
     message: *mut u8,
     max_message_length: u16,
     source_connection_string: *mut u8,
     source_connection_string_length: *mut u8,
     _destination_connection_string: *mut u8,
-    destination_connection_string_length: *mut u8,
+    _destination_connection_string_length: *mut u8,
     max_connection_string_length: u8,
-    out_network_port_instance: *mut u32,
+    network_port_instance: *mut u32,
 ) -> u16 {
-    let result = catch_unwind(|| {
-        // SAFETY: these pointers are supplied by the stack for the duration
-        // of this call, per the adapter's documented contract.
-        unsafe {
-            // The out-params arrive UNINITIALIZED - write every one we do
-            // not fill with real data, or the stack reads garbage.
-            *source_connection_string_length = 0;
-            *destination_connection_string_length = 0;
-            if max_connection_string_length < 6 {
-                return 0; // cannot even fit an IPv4 connection string
-            }
-            let datagram = match UDP.lock().unwrap().recv() {
-                Some(d) => d,
-                None => return 0, // nothing waiting this tick
-            };
-            let length = datagram.message.len();
-            if length > max_message_length as usize {
-                eprintln!(
-                    "Error: dropping {length}-byte datagram from {}:{} - larger than the stack's {max_message_length}-byte receive buffer.",
-                    datagram.from_ip, datagram.from_port
-                );
-                return 0;
-            }
-            std::ptr::copy_nonoverlapping(datagram.message.as_ptr(), message, length);
-            // 6-byte IPv4 connection string: 4 IP octets, then the port
-            // BIG-endian.
-            let octets = datagram.from_ip.octets();
-            for i in 0..4 {
-                *source_connection_string.add(i) = octets[i];
-            }
-            *source_connection_string.add(4) = (datagram.from_port >> 8) as u8;
-            *source_connection_string.add(5) = (datagram.from_port & 0xFF) as u8;
-            *source_connection_string_length = 6;
-            // Which Network Port object this datagram arrived on.
-            *out_network_port_instance = constants::NETWORK_PORT_INSTANCE;
-            length as u16
+    catch_unwind(|| {
+        if max_connection_string_length < 6 || BOUND_PORT.load(Ordering::SeqCst) == 0 {
+            return 0;
         }
-    });
-    result.unwrap_or(0)
+        // SAFETY: the stack supplies a writable buffer of max_message_length
+        // bytes and the out-parameters for the duration of this call.
+        let buffer = unsafe { std::slice::from_raw_parts_mut(message, max_message_length as usize) };
+        let Some((length, from_ip, from_port)) = udp().receive(buffer) else {
+            return 0; // nothing waiting this tick
+        };
+        let instance = NETWORK_PORT_INSTANCE.load(Ordering::SeqCst);
+        let octets = from_ip.octets();
+        println!(
+            "RX {length} bytes from {from_ip}:{from_port} (Network Port {instance}) - {}",
+            summarize_bacnet_frame(&buffer[..length])
+        );
+        unsafe {
+            let source = std::slice::from_raw_parts_mut(source_connection_string, 6);
+            source[..4].copy_from_slice(&octets);
+            source[4] = (from_port >> 8) as u8;
+            source[5] = (from_port & 0xFF) as u8;
+            *source_connection_string_length = 6;
+            // Which Network Port object the datagram arrived on: this
+            // device's one.
+            *network_port_instance = instance;
+        }
+        length as u16
+    })
+    .unwrap_or(0)
 }
 
-/// Fires from inside `BACnetStack_Tick()` and synchronously from every
-/// `BACnetStack_Send*` export. THE RETURN IS A FLAG, NOT A COUNT - the stack
-/// only tests it against zero.
-extern "C" fn on_send(
+/// The stack calls this to SEND a BACnet message to a connection string
+/// (IP[4] + port[2]), unicast or broadcast alike (the socket has broadcast
+/// enabled). The C++ helper's rules:
+///   - No connection string (null / length 0): the stack means "broadcast on
+///     this data link" - send to the local subnet broadcast on the bound
+///     port (C++ `common/` 3.2.0).
+///   - 1..5 octets: not a BACnet/IP address - refused (return 0).
+///   - `broadcast` = true with THIS socket's own address: the stack means
+///     "this subnet" (stack issue #3933) - send to the local subnet
+///     broadcast (C++ `common/` 3.4.0). Every other address is sent to as
+///     given.
+///
+/// THE RETURN IS A FLAG, NOT A COUNT - the stack only tests it against zero.
+extern "C" fn on_send_message(
     message: *const u8,
     message_length: u16,
     connection_string: *const u8,
     connection_string_length: u8,
-    _network_port_instance: u32,
-    _broadcast: bool,
+    network_port_instance: u32,
+    broadcast: bool,
 ) -> u16 {
-    let result = catch_unwind(|| {
-        if connection_string_length < 6 {
-            return 0;
+    catch_unwind(|| {
+        let bound_port = BOUND_PORT.load(Ordering::SeqCst);
+        if bound_port == 0 || network_port_instance != NETWORK_PORT_INSTANCE.load(Ordering::SeqCst) {
+            return 0; // not a port this device has a socket for
         }
-        // SAFETY: the stack guarantees these buffers are valid for the
-        // duration of this call.
-        let (to_ip, to_port, buffer) = unsafe {
-            let octets = std::slice::from_raw_parts(connection_string, 6);
-            let to_ip = Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]);
-            let to_port = ((octets[4] as u16) << 8) | (octets[5] as u16);
-            let buffer = std::slice::from_raw_parts(message, message_length as usize).to_vec();
-            (to_ip, to_port, buffer)
+        let mut is_broadcast = broadcast;
+        let (to_ip, to_port) = if connection_string.is_null() || connection_string_length == 0 {
+            is_broadcast = true;
+            (local_broadcast_ipv4(), bound_port)
+        } else if connection_string_length < 6 {
+            return 0;
+        } else {
+            // SAFETY: the stack guarantees connection_string_length octets.
+            let octets = unsafe { std::slice::from_raw_parts(connection_string, 6) };
+            let mut ip = [octets[0], octets[1], octets[2], octets[3]];
+            let port = ((octets[4] as u16) << 8) | octets[5] as u16;
+            if broadcast && port == bound_port {
+                if let Some((own_ip, _)) = primary_ipv4() {
+                    if ip == own_ip {
+                        // A broadcast addressed to this socket itself: the
+                        // stack means this subnet (see above).
+                        ip = local_broadcast_ipv4();
+                    }
+                }
+            }
+            (ip, port)
         };
-        UDP.lock().unwrap().send(&buffer, to_ip, to_port);
-        message_length
-    });
-    result.unwrap_or(0)
+        // SAFETY: the stack guarantees message_length readable octets.
+        let frame = unsafe { std::slice::from_raw_parts(message, message_length as usize) };
+        let destination = Ipv4Addr::from(to_ip);
+        let sent = udp().send(destination, to_port, frame);
+        println!(
+            "TX {sent} bytes to {destination}:{to_port}{} (Network Port {network_port_instance}) - {}",
+            if is_broadcast { " (broadcast)" } else { "" },
+            summarize_bacnet_frame(frame)
+        );
+        sent as u16
+    })
+    .unwrap_or(0)
 }
 
-/// Unix epoch SECONDS.
+/// The current time as CASBACnetTime: int64 seconds since the UNIX epoch.
 extern "C" fn on_get_system_time() -> i64 {
     catch_unwind(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
+            .map(|elapsed| elapsed.as_secs() as i64)
             .unwrap_or(0)
     })
     .unwrap_or(0)
 }
 
-/// Register the receive/send/system-time callbacks against the shared
-/// `SimpleUdp`. Call once, after the CAS BACnet Stack library is resolvable
-/// and before `BACnetStack_AddDevice`.
-///
-/// Unlike the C++/C#/Python editions, this takes no `network_port_instance`
-/// parameter: the callbacks are plain function pointers that read
-/// `constants::NETWORK_PORT_INSTANCE` directly (see the module doc).
-pub fn register_common_callbacks() {
-    bacnet::BACnetStack_RegisterCallbackReceiveMessageForPort(Some(on_receive))
-        .expect("BACnetStack_RegisterCallbackReceiveMessageForPort symbol lookup failed");
-    bacnet::BACnetStack_RegisterCallbackSendMessageForPort(Some(on_send))
-        .expect("BACnetStack_RegisterCallbackSendMessageForPort symbol lookup failed");
-    bacnet::BACnetStack_RegisterCallbackGetSystemTime(Some(on_get_system_time))
-        .expect("BACnetStack_RegisterCallbackGetSystemTime symbol lookup failed");
+/// Register the receive / send / system-time callbacks. Call once, after the
+/// CAS BACnet Stack has loaded and before `BACnetStack_AddDevice`.
+pub fn register_common_callbacks() -> bool {
+    bacnet::BACnetStack_RegisterCallbackReceiveMessageForPort(Some(on_receive_message)).is_ok()
+        && bacnet::BACnetStack_RegisterCallbackSendMessageForPort(Some(on_send_message)).is_ok()
+        && bacnet::BACnetStack_RegisterCallbackGetSystemTime(Some(on_get_system_time)).is_ok()
 }
 
-// -----------------------------------------------------------------------------
-// I-Am
-// -----------------------------------------------------------------------------
-
-/// Broadcast an unsolicited I-Am announcing this device - every example
-/// sends one on start-up. Targets the LOCAL subnet broadcast (the device's
-/// own network) rather than the global 255.255.255.255 / network 0xFFFF.
-pub fn send_i_am(device_instance: u32, udp_port: u16) -> bool {
-    let local = get_local_ipv4();
-    let broadcast_octets = local.broadcast.octets();
-    let connection_string: [u8; 6] = [
-        broadcast_octets[0],
-        broadcast_octets[1],
-        broadcast_octets[2],
-        broadcast_octets[3],
-        (udp_port >> 8) as u8,
-        (udp_port & 0xFF) as u8,
-    ];
+/// Broadcast an unsolicited I-Am announcing this device - every example sends
+/// one on start-up. Targets the LOCAL subnet broadcast (the device's own
+/// network, ip | ~mask) on the bound port rather than the global
+/// 255.255.255.255 / network 0xFFFF.
+pub fn send_i_am(device_instance: u32) -> bool {
+    let broadcast = local_broadcast_ipv4();
+    let port = BOUND_PORT.load(Ordering::SeqCst);
+    let connection_string: [u8; 6] =
+        [broadcast[0], broadcast[1], broadcast[2], broadcast[3], (port >> 8) as u8, (port & 0xFF) as u8];
     bacnet::BACnetStack_SendIAm(
         device_instance,
         connection_string.as_ptr(),
         6,
-        constants::NETWORK_PORT_INSTANCE,
+        NETWORK_PORT_INSTANCE.load(Ordering::SeqCst),
         true, // broadcast
-        0,    // destinationNetwork: local network
+        0,    // destinationNetwork: the local network only
         std::ptr::null(),
         0,
     )
@@ -289,45 +321,313 @@ pub fn send_i_am(device_instance: u32, udp_port: u16) -> bool {
 }
 
 // -----------------------------------------------------------------------------
-// CLI helpers
+// Version, help and the command line
 // -----------------------------------------------------------------------------
 
-pub fn print_version(app_name: &str, app_version: &str) {
-    println!("{app_name} v{app_version} (common v{COMMON_VERSION})");
-    println!(
-        "CAS BACnet Stack v{}.{}.{}.{}",
+/// The loaded CAS BACnet Stack's version, "major.minor.patch.build".
+pub fn stack_version() -> String {
+    format!(
+        "{}.{}.{}.{}",
         bacnet::BACnetStack_GetAPIMajorVersion().unwrap_or(0),
         bacnet::BACnetStack_GetAPIMinorVersion().unwrap_or(0),
         bacnet::BACnetStack_GetAPIPatchVersion().unwrap_or(0),
-        bacnet::BACnetStack_GetAPIBuildVersion().unwrap_or(0),
-    );
+        bacnet::BACnetStack_GetAPIBuildVersion().unwrap_or(0)
+    )
 }
 
-/// `--port <n>`: an integer 1..65535.
-pub fn parse_port(raw: &str) -> Result<u16, String> {
-    raw.parse::<u16>()
-        .map_err(|_| format!("--port expects an integer 1..65535, got \"{raw}\""))
-        .and_then(|v| {
-            if v == 0 {
-                Err(format!("--port expects an integer 1..65535, got \"{raw}\""))
-            } else {
-                Ok(v)
-            }
-        })
+/// The three version lines every example in the series prints: this example,
+/// the CAS BACnet Stack it loaded, and this `common/`.
+pub fn print_version(app_name: &str, app_version: &str) {
+    println!("{app_name} v{app_version}");
+    println!("CAS BACnet Stack version: {}", stack_version());
+    println!("Common helper (common/) version: {COMMON_VERSION}");
 }
 
-/// `--deviceID <inst>`: an integer 0..4194302. 4194303 is the BACnet
-/// "unconfigured" sentinel - a real device may not use it.
-pub fn parse_device_id(raw: &str) -> Result<u32, String> {
-    raw.parse::<u32>()
-        .map_err(|_| format!("--deviceID expects an integer 0..4194302, got \"{raw}\""))
-        .and_then(|v| {
-            if v > 4194302 {
-                Err(format!(
-                    "--deviceID expects an integer 0..4194302, got \"{raw}\""
-                ))
-            } else {
-                Ok(v)
+/// The interactive commands (no version banner). See `poll_key()` for why a
+/// key is followed by Enter on a terminal.
+fn print_interactive_commands() {
+    println!("Commands (on a terminal, press the key, then Enter):");
+    println!("  h     - show this help (version + commands)");
+    println!("  q     - quit");
+    println!("  u     - increase Analog Input 1 by 1.1 (up)");
+    println!("  d     - decrease Analog Input 1 by 1.1 (down)");
+}
+
+/// The 'h' command: the version banner, then the commands.
+pub fn print_help(app_name: &str, app_version: &str) {
+    print_version(app_name, app_version);
+    print_interactive_commands();
+}
+
+/// Print `--help` (also `-h`, `/?`) or `--version` and return true when the
+/// program should exit (with 0) without starting the device.
+pub fn handle_help_and_version_args(arguments: &[String], app_name: &str, app_version: &str) -> bool {
+    for argument in arguments.iter().skip(1) {
+        match argument.as_str() {
+            "--help" | "-h" | "/?" => {
+                print_version(app_name, app_version);
+                println!();
+                println!("Usage: <executable> [options]");
+                println!();
+                println!("Options:");
+                println!("  --help, -h        Show this help and exit.");
+                println!("  --version         Show version information and exit.");
+                println!("  --deviceID <n>    BACnet device instance (0..4194302). Each example in");
+                println!("                    this series has its own default so several can run on");
+                println!("                    one subnet at once.");
+                println!("  --port <n>        BACnet/IP UDP port (1..65535). Default 47808 (0xBAC0).");
+                println!("                    Use a non-default port to avoid clashing with another");
+                println!("                    BACnet device already on 47808 on this host.");
+                println!();
+                print_interactive_commands();
+                return true;
             }
-        })
+            "--version" => {
+                print_version(app_name, app_version);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A whole token of decimal digits only - "12abc", "", "-1" and overflow are
+/// all rejected, so a typo is reported instead of silently becoming another
+/// number.
+fn parse_whole_number(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|character| character.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u64>().ok()
+}
+
+/// `--port <n>` (1..65535). An invalid value prints a warning and the
+/// default is used.
+pub fn parse_port_arg(arguments: &[String], default_port: u16) -> u16 {
+    for index in 1..arguments.len() {
+        if index + 1 >= arguments.len() {
+            break;
+        }
+        if arguments[index] == "--port" {
+            match parse_whole_number(&arguments[index + 1]) {
+                Some(port) if (1..=65535).contains(&port) => return port as u16,
+                _ => println!(
+                    "Warning: ignoring invalid --port \"{}\" (want 1..65535); using {default_port}.",
+                    arguments[index + 1]
+                ),
+            }
+        }
+    }
+    default_port
+}
+
+/// `--deviceID <n>` (0..4194302 - 4194303 is the "unconfigured" wildcard,
+/// not a usable instance). An invalid value prints a warning and the default
+/// is used.
+pub fn parse_device_id_arg(arguments: &[String], default_device_id: u32) -> u32 {
+    for index in 1..arguments.len() {
+        if index + 1 >= arguments.len() {
+            break;
+        }
+        if arguments[index] == "--deviceID" {
+            match parse_whole_number(&arguments[index + 1]) {
+                Some(device_id) if device_id < 4194303 => return device_id as u32,
+                _ => println!(
+                    "Warning: ignoring invalid --deviceID \"{}\" (want 0..4194302); using {default_device_id}.",
+                    arguments[index + 1]
+                ),
+            }
+        }
+    }
+    default_device_id
+}
+
+// -----------------------------------------------------------------------------
+// Interactive keys
+// -----------------------------------------------------------------------------
+
+/// What a key press asks for (the C++ helper's `KeyCommand`, the subset
+/// this example uses).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KeyCommand {
+    None,
+    Help,
+    Quit,
+    ArrowUp,
+    ArrowDown,
+}
+
+/// The key reader: a background thread reads stdin one byte at a time and
+/// hands each command to the main loop over a channel. It never touches the
+/// stack.
+static KEYS: Lazy<Mutex<mpsc::Receiver<KeyCommand>>> = Lazy::new(|| {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut escape = 0u8; // progress through ESC [ A / ESC [ B (arrow keys)
+        for byte in std::io::stdin().lock().bytes() {
+            let Ok(byte) = byte else { break };
+            let command = match (escape, byte) {
+                (0, 27) => {
+                    escape = 1;
+                    continue;
+                }
+                (1, b'[') => {
+                    escape = 2;
+                    continue;
+                }
+                (2, b'A') => KeyCommand::ArrowUp,
+                (2, b'B') => KeyCommand::ArrowDown,
+                (_, b'h' | b'H') => KeyCommand::Help,
+                (_, b'q' | b'Q') => KeyCommand::Quit,
+                (_, b'u' | b'U') => KeyCommand::ArrowUp,
+                (_, b'd' | b'D') => KeyCommand::ArrowDown,
+                _ => KeyCommand::None,
+            };
+            escape = 0;
+            if command != KeyCommand::None && sender.send(command).is_err() {
+                break; // the main loop has gone
+            }
+        }
+        // stdin closed (EOF) or failed: no more keys; the device keeps running.
+    });
+    Mutex::new(receiver)
+});
+
+/// The next key command, or `KeyCommand::None` - never blocks.
+///
+/// DEVIATION FROM THE C++ HELPER: its `PollKey()` reads single raw key
+/// presses (`_kbhit`/`_getch` on Windows, a raw-mode terminal on POSIX).
+/// Rust's standard library cannot switch a terminal out of line mode, so on
+/// a terminal a key arrives when Enter is pressed, and `u` / `d` stand in
+/// for the up / down arrows (an arrow's ESC [ A / ESC [ B is still
+/// understood where the terminal sends one). From a pipe - how the Wire
+/// Tests drive it - each byte is a key, as in the C++ edition.
+pub fn poll_key() -> KeyCommand {
+    KEYS.lock()
+        .map(|receiver| receiver.try_recv().unwrap_or(KeyCommand::None))
+        .unwrap_or(KeyCommand::None)
+}
+
+/// Put the terminal back as it was. Nothing to restore here (the terminal
+/// never leaves line mode); kept so `main()` reads like the C++ edition.
+pub fn restore_input() {}
+
+// -----------------------------------------------------------------------------
+// One-line frame summary for the RX / TX console lines, e.g.
+//   TX 25 bytes to 192.168.1.255:47808 (broadcast) (Network Port 1) - Unconfirmed: I-Am
+// Same names as the C++ helper (ANSI/ASHRAE 135 cl. 21). The C++ helper also
+// names the object and property of a ReadProperty / WriteProperty, and the
+// DNET / DADR of a routed frame; this edition stops at the service.
+// -----------------------------------------------------------------------------
+
+const CONFIRMED_SERVICE_NAMES: [&str; 32] = [
+    "AcknowledgeAlarm", "ConfirmedCOVNotification", "ConfirmedEventNotification",
+    "GetAlarmSummary", "GetEnrollmentSummary", "SubscribeCOV", "AtomicReadFile",
+    "AtomicWriteFile", "AddListElement", "RemoveListElement", "CreateObject",
+    "DeleteObject", "ReadProperty", "ReadPropertyConditional", "ReadPropertyMultiple",
+    "WriteProperty", "WritePropertyMultiple", "DeviceCommunicationControl",
+    "ConfirmedPrivateTransfer", "ConfirmedTextMessage", "ReinitializeDevice",
+    "VTOpen", "VTClose", "VTData", "Authenticate", "RequestKey", "ReadRange",
+    "LifeSafetyOperation", "SubscribeCOVProperty", "GetEventInformation",
+    "SubscribeCOVPropertyMultiple", "ConfirmedCOVNotificationMultiple",
+];
+
+const UNCONFIRMED_SERVICE_NAMES: [&str; 12] = [
+    "I-Am", "I-Have", "UnconfirmedCOVNotification", "UnconfirmedEventNotification",
+    "UnconfirmedPrivateTransfer", "UnconfirmedTextMessage", "TimeSynchronization",
+    "Who-Has", "Who-Is", "UTCTimeSynchronization", "WriteGroup",
+    "UnconfirmedCOVNotificationMultiple",
+];
+
+const REJECT_REASON_NAMES: [&str; 10] = [
+    "other", "buffer-overflow", "inconsistent-parameters",
+    "invalid-parameter-data-type", "invalid-tag", "missing-required-parameter",
+    "parameter-out-of-range", "too-many-arguments", "undefined-enumeration",
+    "unrecognized-service",
+];
+
+const ABORT_REASON_NAMES: [&str; 12] = [
+    "other", "buffer-overflow", "invalid-apdu-in-this-state",
+    "preempted-by-higher-priority-task", "segmentation-not-supported",
+    "security-error", "insufficient-security", "window-size-out-of-range",
+    "application-exceeded-reply-time", "out-of-resources", "tsm-timeout",
+    "apdu-too-long",
+];
+
+fn named_or_number(label: &str, names: &[&str], number: Option<u8>, number_label: &str) -> String {
+    match number {
+        None => label.to_string(),
+        Some(number) => match names.get(number as usize) {
+            Some(name) => format!("{label}: {name}"),
+            None => format!("{label}: {number_label}={number}"),
+        },
+    }
+}
+
+/// Describe a BACnet/IP frame (BVLC + NPDU + APDU) in one short line; "?"
+/// when it is not one.
+pub fn summarize_bacnet_frame(frame: &[u8]) -> String {
+    if frame.len() < 4 || frame[0] != 0x81 {
+        return "?".to_string();
+    }
+    let bvlc_function = frame[1];
+    let mut offset = 4usize;
+    match bvlc_function {
+        0x0A | 0x0B => {}         // Original-Unicast-NPDU, Original-Broadcast-NPDU
+        0x04 => offset += 6,      // Forwarded-NPDU carries the original source's B/IP address
+        _ => return format!("BVLC function=0x{bvlc_function:02X}"),
+    }
+    if offset + 2 > frame.len() {
+        return "?".to_string();
+    }
+    let control = frame[offset + 1];
+    offset += 2;
+    let has_destination = control & 0x20 != 0;
+    if has_destination {
+        if offset + 3 > frame.len() {
+            return "?".to_string();
+        }
+        offset += 3 + frame[offset + 2] as usize;
+    }
+    if control & 0x08 != 0 {
+        // source specifier
+        if offset + 3 > frame.len() {
+            return "?".to_string();
+        }
+        offset += 3 + frame[offset + 2] as usize;
+    }
+    if has_destination {
+        offset += 1; // hop count
+    }
+    if offset >= frame.len() {
+        return "?".to_string();
+    }
+    if control & 0x80 != 0 {
+        return format!("Network-Layer-Message: type={}", frame[offset]);
+    }
+    let at = |index: usize| frame.get(index).copied();
+    let pdu_type = frame[offset] >> 4;
+    let segmented = frame[offset] & 0x08 != 0;
+    match pdu_type {
+        0 => named_or_number(
+            "ConfirmedRequest",
+            &CONFIRMED_SERVICE_NAMES,
+            at(offset + if segmented { 5 } else { 3 }),
+            "service",
+        ),
+        1 => named_or_number("Unconfirmed", &UNCONFIRMED_SERVICE_NAMES, at(offset + 1), "service"),
+        2 => named_or_number("SimpleACK", &CONFIRMED_SERVICE_NAMES, at(offset + 2), "service"),
+        3 => named_or_number(
+            "ComplexACK",
+            &CONFIRMED_SERVICE_NAMES,
+            at(offset + if segmented { 4 } else { 2 }),
+            "service",
+        ),
+        4 => "SegmentACK".to_string(),
+        5 => named_or_number("Error", &CONFIRMED_SERVICE_NAMES, at(offset + 2), "service"),
+        6 => named_or_number("Reject", &REJECT_REASON_NAMES, at(offset + 2), "reason"),
+        7 => named_or_number("Abort", &ABORT_REASON_NAMES, at(offset + 2), "reason"),
+        _ => "?".to_string(),
+    }
 }

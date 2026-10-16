@@ -6,6 +6,67 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-10-16
+
+A faithful Rust port of the Profile-functional
+[BACnetProfileExample-B-SS-CPP](https://github.com/chipkin/BACnetProfileExample-B-SS-CPP)
+v1.3.0: the readings follow a sensor Simulation, a broken sensor is reported the
+BACnet way, and the C++ edition's Wire Tests run against this program unchanged.
+
+### Added
+
+- **The sensor Simulation** (`src/main.rs` section 2,
+  `sensor_simulation_tick()`): Analog Input 1 ramps 18.0 .. 26.0 C at 0.5 C a
+  second, Binary Input 1 toggles every 3 s, Multi-State Input 1 steps
+  1 -> 2 -> 3 -> 1 every 4 s. Outside the BACnet Surface, labelled as
+  Simulation in the README.
+- **Failure Mode - a broken sensor.** Analog Input 1 `Reliability` (optional,
+  now enabled and served) reads `open-loop` while the simulated wire is broken,
+  and the stack sets the FAULT bit of `Status_Flags` from it; the reading
+  freezes. The wire breaks only through the test-only hook
+  `CAS_EXAMPLE_TEST_SENSOR_FAULT_FILE` (an environment variable naming a file:
+  broken while the file exists), as in the C++ edition.
+- **Wire Tests**: `tests/` copied unchanged from the C++ edition (discovery,
+  sensing, failure modes) and `wiretest/` 0.7.0 vendored byte-identical. Run
+  with `--exe target/release/BACnetExampleBSS`. Verified on Windows: 3 runs in
+  a row, 36/36 checks each.
+- `TODO.md`: the stack's Rust adapter defect this example works around.
+
+### Changed
+
+- **Stack Pin `ec60c718` -> `64b2cfac5`** (`6.x`, CAS BACnet Stack 6.0.23).
+- **The stack's adapter is used in place, never copied.** The vendored, edited
+  copy of the Rust adapter (`src/cas_bacnet_stack/`) is gone. `src/main.rs`
+  compiles `submodules/cas-bacnet-stack/adapters/rust/cas_bacnet_stack_adapters.rs`
+  in place (`#[path]` module), and the stack library is loaded from
+  `submodules/cas-bacnet-stack/bin/`, where it is built - no copy next to the
+  executable. A library that cannot be loaded makes the adapter panic, so
+  `load_bacnet_functions()` probes it first, marked as a workaround (adapter
+  defect, not filed - TODO.md).
+- **The executable is `BACnetExampleBSS`**, the C++ edition's name
+  (`[[bin]]` in `Cargo.toml`).
+- Start-up follows the C++ `main()` step for step: load the stack, `--help` /
+  `--version` before the socket, the three-line version banner,
+  `FYI: Listening for BACnet/IP on UDP port ...`, the start-up I-Am to the
+  local subnet broadcast, then `ready`; every frame in or out prints an `RX` /
+  `TX` line.
+- Command line as in the C++ edition: an invalid `--port` / `--deviceID` prints
+  a warning and the default is used (it used to stop the program), and unknown
+  arguments are ignored.
+- Interactive keys read stdin byte by byte: `h`, `q`, `u`, `d` (on a terminal,
+  key then Enter); a `q` written to a pipe quits at once, so the Wire Tests stop
+  the example cleanly.
+- Errors print to stdout with the C++ edition's wording.
+- `common/` 1.1.0 (see `src/common/CHANGELOG.md`); new dependency `if-addrs`
+  (the primary interface's real subnet mask).
+- Protocol_Revision 30 (from the stack at the pin).
+- `.gitignore` covers every stack binary name; `release.yml` builds the stack
+  only to compile and test, runs the Wire Tests on Linux, and never puts the
+  stack's `.dll` / `.so` into an artifact or release asset (the package step
+  and a guard step in the release job check it).
+- README, TUTORIAL, AGENTS.md, docs/PICS.md and docs/objects.json rewritten
+  for the above.
+
 ## [1.0.2] - unreleased
 
 ### Changed

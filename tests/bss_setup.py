@@ -26,13 +26,13 @@ sys.path.insert(0, str(REPOSITORY))
 
 import wiretest  # noqa: E402  (the vendored harness at the repository root)
 
-# Match main.cpp.
+# Match src/main.rs (the Rust port of BACnetProfileExample-B-SS-CPP's main.cpp).
 DEVICE_INSTANCE = 389001
 ANALOG_INPUT = (wiretest.OBJECT_TYPE_ANALOG_INPUT, 1)             # "Bronze"
 BINARY_INPUT = (wiretest.OBJECT_TYPE_BINARY_INPUT, 1)             # "Emerald"
 MULTI_STATE_INPUT = (wiretest.OBJECT_TYPE_MULTI_STATE_INPUT, 1)   # "Hot Pink"
 
-# The Simulation (main.cpp section 2): once a second the temperature moves 0.5 C
+# The Simulation (src/main.rs section 2): once a second the temperature moves 0.5 C
 # between 18.0 and 26.0; the binary input toggles every 3 s; the multi-state input
 # steps 1 -> 2 -> 3 -> 1 every 4 s.
 ANALOG_INPUT_LOWEST, ANALOG_INPUT_HIGHEST, ANALOG_INPUT_STEP = 18.0, 26.0, 0.5
@@ -62,12 +62,17 @@ ERROR_CLASS_OBJECT, ERROR_CLASS_PROPERTY = 1, 2
 ERROR_CODE_UNKNOWN_OBJECT, ERROR_CODE_UNKNOWN_PROPERTY, ERROR_CODE_INVALID_ARRAY_INDEX = 31, 32, 42
 
 
+def default_exe():
+    """This port's own build output (`cargo build --release`): target/release/BACnetExampleBSS."""
+    return str(REPOSITORY / "target" / "release" / ("BACnetExampleBSS" + (".exe" if os.name == "nt" else "")))
+
+
 def parser(description):
     arguments = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
-    arguments.add_argument("--exe", default=str(wiretest.default_exe(REPOSITORY, "BACnetExampleBSS")),
-                           help="path to BACnetExampleBSS (default: build/BACnetExampleBSS)")
-    arguments.add_argument("--port", type=int, default=47821,
-                           help="the smart sensor's UDP port (default 47821)")
+    arguments.add_argument("--exe", default=default_exe(),
+                           help="path to BACnetExampleBSS (default: target/release/BACnetExampleBSS)")
+    arguments.add_argument("--port", type=int, default=47825,
+                           help="the smart sensor's UDP port (default 47825)")
     return arguments
 
 

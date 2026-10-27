@@ -3,6 +3,25 @@
 All notable changes to the vendored Rust `common/` helpers. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.2.0] - unreleased
+
+The C++ `common/` 3.5.0 `--deviceName` option, for the Rust edition.
+
+### Added
+
+- `parse_device_name_arg(arguments, default_device_name)`: the Device object's
+  Object_Name from `--deviceName <text>`, the same rules as the C++ edition -
+  1..`MAX_DEVICE_NAME_LENGTH` (255) bytes of UTF-8, no control characters;
+  anything else prints a warning and keeps the default. Object_Name must be
+  unique across the BACnet internetwork (cl. 12.1.1.4), so it has to be
+  configurable per unit, like the instance.
+- `handle_help_and_version_args_with_options(..., show_device_name_cli_option)`:
+  pass `true` when the example reads `--deviceName`, and `--help` lists it.
+  `handle_help_and_version_args()` is unchanged (it prints exactly what 1.1.0
+  printed).
+- `DeviceState::device_name` (`device_state.rs`): the configured Object_Name,
+  which the property callbacks serve.
+
 ## [1.1.0] - 2026-10-16
 
 Follows the C++ `common/` 3.4.0 conventions (BACnetProfileExample-B-SS-CPP

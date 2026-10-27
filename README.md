@@ -19,11 +19,11 @@ test-only hook and command-line options, proven by the same
 - **[docs/PICS.md](docs/PICS.md)** - the Protocol Implementation Conformance
   Statement: every object, every property, and who answers it.
 
-> **Versions:** this document describes **example v1.1.0**, built and verified
-> against **CAS BACnet Stack 6.0.23** (`6.x` @ `64b2cfac5`, the `ReleaseDll`
-> shared library built from the submodule, loaded at run time through the
+> **Versions:** this document describes **example v1.2.0**, built and verified
+> against **CAS BACnet Stack 6.0.23** (`6.x` @ `69b6249f`, the shared
+> library built from the submodule with the stack's CMake, loaded at run time through the
 > stack's Rust adapter compiled in place from the submodule), at
-> **Protocol_Revision 30**, with the Rust `common/` helper at **v1.1.0** and
+> **Protocol_Revision 30**, with the Rust `common/` helper at **v1.2.0** and
 > `wiretest/` at **0.7.0**. Running the example prints all three versions - if
 > what it prints disagrees with this line, trust the program and check
 > `CHANGELOG.md`.
@@ -172,16 +172,18 @@ This is a **self-contained** project. It ships:
 - `submodules/cas-bacnet-stack/` - the **CAS BACnet Stack as a git submodule**
   (private; requires a license - see above). Its Rust adapter,
   `adapters/rust/cas_bacnet_stack_adapters.rs`, is compiled into this example
-  in place; its MSVC / g++ build produces the shared library, in its own `bin/`
-  folder.
+  in place; its CMake build produces the shared library, which `cmake --install`
+  puts in its own `bin/` folder.
 
 ## Prerequisites
 
 - **Rust 1.70 or later** with Cargo (verified with rustc 1.99.1, MSVC host on
   Windows). The crates (`libloading`, `once_cell`, `ctrlc`, `if-addrs`) come
   from crates.io on the first build.
-- **To build the stack's shared library:** on Windows, Visual Studio Build
-  Tools (MSBuild, C++); on Linux, a C++17 g++.
+- **To build the stack's shared library:** **CMake 3.25 or later** (4.2 or
+  later for the stack's Visual Studio 2026 presets) - the stack's only build.
+  On Windows, Visual Studio 2026 (or 2022) or its Build Tools with the C++
+  workload; on Linux, a C++17 toolchain (g++/clang++) and Ninja.
 - **Python 3** (standard library only) to run the Wire Tests.
 - Git (to fetch the stack submodule).
 
@@ -200,30 +202,48 @@ The library goes into the submodule's own `bin/` folder, and the example loads
 it from there at run time. Do not copy it into this repository (it is
 gitignored, and never part of a release).
 
-**Windows** - the stack's MSVC project has a `ReleaseDll|x64` configuration
-that builds exactly this DLL, under exactly this name (a customer-interface
-build: no test-tool exports):
+The stack has **one build, CMake** (`CMakeLists.txt` and `CMakePresets.json`
+in the submodule; its README's "Building and testing" and AGENTS.md
+"Building" list the presets). Each preset builds into
+`submodules/cas-bacnet-stack/build-<preset>/`, and `cmake --install
+build-<preset>` copies the library into the submodule's `bin/`, under exactly
+the name the example loads. It is a customer-interface build (no test-tool
+exports). Run the commands from the submodule's folder, because `cmake
+--preset` reads `CMakePresets.json` from the current directory.
+
+**Windows** - the `windows-x64-dll` preset (Visual Studio 2026, CMake 4.2 or
+later; use `windows-x64-dll-vs2022` / `windows-x64-dll-vs2022-release` with
+Visual Studio 2022). PowerShell or a Developer Prompt:
 
 ```powershell
-& "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\amd64\MSBuild.exe" `
-  submodules\cas-bacnet-stack\projects\msvs\CASBACnetStack\CASBACnetStack.vcxproj `
-  -p:Configuration=ReleaseDll -p:Platform=x64 -m
-# -> submodules\cas-bacnet-stack\bin\CASBACnetStack_x64_Release.dll
+cd submodules\cas-bacnet-stack
+cmake --preset windows-x64-dll
+cmake --build --preset windows-x64-dll-release
+cmake --install build-windows-x64-dll --config Release   # -> bin\CASBACnetStack_x64_Release.dll
+cd ..\..
 ```
 
-(Adjust the MSBuild path to your Visual Studio / Build Tools install.)
+The install step copies the DLL only: its import library has the stack's
+static-library name and stays in the build tree; the example does not need it
+(it opens the DLL at run time).
 
-**Linux** - build the shared library straight from the stack's sources:
+**Linux** - the `linux-x64-release-shared` preset (Ninja):
 
 ```bash
-mkdir -p submodules/cas-bacnet-stack/bin
-g++ -shared -fPIC -std=c++17 -O2 \
-    -I submodules/cas-bacnet-stack/source \
-    submodules/cas-bacnet-stack/source/*.cpp \
-    -o submodules/cas-bacnet-stack/bin/libCASBACnetStack_x64_Release.so
+cd submodules/cas-bacnet-stack
+cmake --preset linux-x64-release-shared
+cmake --build --preset linux-x64-release-shared
+cmake --install build-linux-x64-release-shared   # -> bin/libCASBACnetStack_x64_Release.so
+cd ../..
 ```
 
-Only the **Release** library is used (there is no `DebugDll` configuration).
+The stack's own `.gitignore` already ignores `build-*/` and `bin/`, so the
+submodule stays clean. Only the **Release** library is used.
+
+(Before stack `6.x` @ `29b83de6` this README built the DLL with MSBuild from
+the stack's `projects/msvs/` Visual Studio project and the `.so` with a
+hand-written `g++ -shared` line. The stack has since removed `projects/msvs/`
+and `projects/linux/`; CMake is its only build.)
 
 ### 2. Build the example
 
@@ -238,7 +258,7 @@ The build has no warnings. It also compiles the stack's Rust adapter, from
 ## Run
 
 ```bash
-./target/release/BACnetExampleBSS --port 47821 --deviceID 12345
+./target/release/BACnetExampleBSS --port 47825 --deviceID 12345 --deviceName "Chipkin Example B-SS Unit 2"
 ```
 
 The executable loads the stack library when it starts, before any other stack
@@ -258,12 +278,12 @@ If none of them has the library, the example prints the message shown in
 Expected output:
 
 ```
-BACnet B-SS (Smart Sensor) Example - Rust v1.1.0
+BACnet B-SS (Smart Sensor) Example - Rust v1.2.0
 CAS BACnet Stack version: 6.0.23.0
-Common helper (common/) version: 1.1.0
-FYI: Listening for BACnet/IP on UDP port 47821 (Network Port 1).
-TX 21 bytes to <your-subnet-broadcast>:47821 (broadcast) (Network Port 1) - Unconfirmed: I-Am
-FYI: Device 12345 ("Chipkin Example B-SS") ready. Vendor ID 389. Press 'h' for help.
+Common helper (common/) version: 1.2.0
+FYI: Listening for BACnet/IP on UDP port 47825 (Network Port 1).
+TX 21 bytes to <your-subnet-broadcast>:47825 (broadcast) (Network Port 1) - Unconfirmed: I-Am
+FYI: Device 12345 ("Chipkin Example B-SS Unit 2") ready. Vendor ID 389. Press 'h' for help.
 ```
 
 Every BACnet frame in or out then prints one `RX` / `TX` line. The device
@@ -276,10 +296,12 @@ firewall. To use a different port, pass `--port`.
 |--------|---------|---------|
 | `--port <n>` | `47808` | UDP port to listen on (BACnet/IP). |
 | `--deviceID <n>` | `389001` | The device's BACnet instance number (BACnet requires this to be configurable). |
+| `--deviceName <text>` | `Chipkin Example B-SS` | The Device object's `Object_Name`, 1..255 bytes, no control characters. It must be unique across the BACnet internetwork, so give every unit its own (BACnet requires it to be configurable, like the instance). An invalid value prints a warning and keeps the default. |
 | `--help`, `-h` | - | Show usage and exit. |
 | `--version` | - | Print the example, stack and `common/` versions, then exit. |
 
-An invalid `--port` or `--deviceID` prints a warning and the default is used.
+An invalid `--port`, `--deviceID` or `--deviceName` prints a warning and the
+default is used.
 
 ### Interactive commands
 
@@ -362,29 +384,28 @@ Use a BACnet client such as the
 
 The checks above, automated: a Python BACnet client (the Peer) drives the
 running example over BACnet/IP from outside it. Python 3 standard library only.
-The scripts are the C++ edition's `tests/`, **unchanged**; the Rust build is a
-single executable, so `--exe` points them at it.
+The scripts are the C++ edition's `tests/`, with this port's defaults: `--exe`
+is the Cargo build, `target/release/BACnetExampleBSS`, and `--port` is 47825.
 
 | Script | What it proves |
 |---|---|
 | `discovery_test.py` | Who-Is, the Device's `Object_List`, then for every object its `Property_List` and a ReadProperty of every property it lists - every read comes back as a value. |
+| `configuration_test.py` | The Device's identity is configurable at start-up: with `--deviceID 389901 --deviceName "Chipkin Example B-SS Unit 2"`, Who-Is, ReadProperty `Object_Name` and Who-Has by name all see the configured instance and name (and 389001 is gone); without them, the defaults; an empty or 256-byte name keeps the default with a warning, a 255-byte one is kept whole. `--help` lists exactly the options the example reads. |
 | `sensing_test.py` | **The Profile Function.** Reads the three sensors again and again for 12 s; the readings follow the Simulation (0.5 C steps, a toggle every 3 s, states in order). Fails against a sensor that serves constants. |
 | `failure_modes_test.py` | **The Failure Modes.** Breaks the simulated sensor wire: `Reliability` `open-loop`, `Status_Flags` FAULT, a frozen reading; repairs it: all clear, the reading moves. Then the errors for an unknown object / property / array index, and the Reject for a WriteProperty. |
 
 Run them all after the build:
 
 ```bash
-python tests/run_wire_tests.py --exe target/release/BACnetExampleBSS --port 47821      # Linux
-python tests/run_wire_tests.py --exe target\release\BACnetExampleBSS.exe --port 47821  # Windows
+python tests/run_wire_tests.py
 ```
 
-(`--exe` is needed: the tests' default is the C++ edition's `build/` folder,
-and Cargo builds into `target/release/`. The library is found through the
-development-checkout fallback, `submodules/cas-bacnet-stack/bin/` - no copy
-next to the executable.) It ends with `ALL WIRE TESTS PASSED`
-(exit 0); about 40 seconds. [tests/README.md](tests/README.md) says what each
-check proves. **Verified on Windows only** (3 runs in a row, 36/36 checks
-each, no `[RETRY]` lines); this port has not been run on Linux. CI
+(`--exe <path>` tests another build, `--port <n>` another UDP port. The
+library is found through the development-checkout fallback,
+`submodules/cas-bacnet-stack/bin/` - no copy next to the executable.) It ends with `ALL WIRE TESTS PASSED`
+(exit 0); about 30 seconds. [tests/README.md](tests/README.md) says what each
+check proves. **Verified on Windows only** (54/54 checks at 1.2.0,
+no `[RETRY]` lines); this port has not been run on Linux. CI
 (`.github/workflows/release.yml`) runs them on Linux.
 
 ## How the Rust binding works
@@ -395,7 +416,7 @@ same; this section is only about what is mechanically different in Rust.
 - **The stack's Rust adapter, in place.** `src/main.rs` compiles
   `submodules/cas-bacnet-stack/adapters/rust/cas_bacnet_stack_adapters.rs` as
   a module (`#[path = ...] mod cas_bacnet_stack_adapters;`). The stack
-  generates that file from its C header (`ci_scripts/generate-rust-adapter.js`);
+  generates that file from its C header (`_ci_scripts/generate-rust-adapter.js`);
   nothing from the stack is copied into this repository.
 - **Loaded at run time.** The adapter opens the shared library with
   `libloading` and looks up each `BACnetStack_*` symbol at its first call. Every

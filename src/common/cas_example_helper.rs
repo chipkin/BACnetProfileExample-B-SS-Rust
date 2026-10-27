@@ -21,9 +21,10 @@
 //!   - `send_i_am()` - the unsolicited I-Am every example sends on start-up.
 //!   - `get_local_ipv4()` - the primary interface's address and netmask (what
 //!     the Network Port object reports).
-//!   - the command line and the console: `handle_help_and_version_args()`,
-//!     `parse_port_arg()`, `parse_device_id_arg()`, `print_version()`,
-//!     `print_help()`, `poll_key()`.
+//!   - the command line and the console: `handle_help_and_version_args()`
+//!     (and `handle_help_and_version_args_with_options()`),
+//!     `parse_port_arg()`, `parse_device_id_arg()`, `parse_device_name_arg()`
+//!     (`--deviceName`), `print_version()`, `print_help()`, `poll_key()`.
 //!
 //! The stack PULLS datagrams: its receive callback asks for one queued
 //! datagram per call and the stack never touches the socket. The
@@ -58,7 +59,7 @@ use crate::common::simple_udp::SimpleUdp;
 /// The version of the vendored `common/` helper itself (NOT the example's
 /// own version). Bump it whenever anything in `common/` changes, and record
 /// the change in `common/CHANGELOG.md`. Printed by `print_version()`.
-pub const COMMON_VERSION: &str = "1.1.0";
+pub const COMMON_VERSION: &str = "1.2.0";
 
 /// The one UDP socket this example owns.
 static UDP: Lazy<Mutex<SimpleUdp>> = Lazy::new(|| Mutex::new(SimpleUdp::new()));
@@ -374,8 +375,25 @@ pub fn print_help(app_name: &str, app_version: &str) {
 }
 
 /// Print `--help` (also `-h`, `/?`) or `--version` and return true when the
-/// program should exit (with 0) without starting the device.
+/// program should exit (with 0) without starting the device. Prints exactly
+/// what 1.1.0 printed: `--deviceName` is not listed (see
+/// `handle_help_and_version_args_with_options()`). Kept for an example that
+/// does not read `--deviceName`; this one does, so it is unused here.
+#[allow(dead_code)]
 pub fn handle_help_and_version_args(arguments: &[String], app_name: &str, app_version: &str) -> bool {
+    handle_help_and_version_args_with_options(arguments, app_name, app_version, false)
+}
+
+/// `handle_help_and_version_args()` with the optional help lines:
+/// `show_device_name_cli_option` lists `--deviceName`, for an example that
+/// reads it (`parse_device_name_arg()`; added in 1.2.0, the Rust edition of
+/// the C++ `common/` 3.5.0 `showDeviceNameCliOption`).
+pub fn handle_help_and_version_args_with_options(
+    arguments: &[String],
+    app_name: &str,
+    app_version: &str,
+    show_device_name_cli_option: bool,
+) -> bool {
     for argument in arguments.iter().skip(1) {
         match argument.as_str() {
             "--help" | "-h" | "/?" => {
@@ -389,6 +407,15 @@ pub fn handle_help_and_version_args(arguments: &[String], app_name: &str, app_ve
                 println!("  --deviceID <n>    BACnet device instance (0..4194302). Each example in");
                 println!("                    this series has its own default so several can run on");
                 println!("                    one subnet at once.");
+                if show_device_name_cli_option {
+                    println!("  --deviceName <text>");
+                    println!(
+                        "                    The Device object's Object_Name (1..{MAX_DEVICE_NAME_LENGTH} bytes, no"
+                    );
+                    println!("                    control characters). It must be unique across the BACnet");
+                    println!("                    internetwork, so give every unit its own. Default: this");
+                    println!("                    example's own name.");
+                }
                 println!("  --port <n>        BACnet/IP UDP port (1..65535). Default 47808 (0xBAC0).");
                 println!("                    Use a non-default port to avoid clashing with another");
                 println!("                    BACnet device already on 47808 on this host.");
@@ -455,6 +482,38 @@ pub fn parse_device_id_arg(arguments: &[String], default_device_id: u32) -> u32 
         }
     }
     default_device_id
+}
+
+/// The longest Device Object_Name `--deviceName` accepts, in UTF-8 bytes.
+pub const MAX_DEVICE_NAME_LENGTH: usize = 255;
+
+/// `--deviceName <text>`: the Device object's Object_Name. Object_Name must be
+/// unique across the BACnet internetwork (cl. 12.1.1.4, 12.11), so two units
+/// that share a compile-time name are non-conformant the moment both are
+/// installed; this makes it per-unit configurable at start-up, the way
+/// `--deviceID` makes the instance configurable. Valid = 1..
+/// `MAX_DEVICE_NAME_LENGTH` bytes of UTF-8 and no control characters (a name
+/// must be printable); anything else prints a warning and the default is
+/// used. The same rules as the C++ edition's `ParseDeviceNameArg()`.
+pub fn parse_device_name_arg(arguments: &[String], default_device_name: &str) -> String {
+    for index in 1..arguments.len() {
+        if index + 1 >= arguments.len() {
+            break;
+        }
+        if arguments[index] == "--deviceName" {
+            let name = &arguments[index + 1];
+            let printable = !name.is_empty()
+                && name.len() <= MAX_DEVICE_NAME_LENGTH
+                && !name.chars().any(|character| (character as u32) < 0x20 || character as u32 == 0x7F);
+            if printable {
+                return name.clone();
+            }
+            println!(
+                "Warning: ignoring invalid --deviceName (want 1..{MAX_DEVICE_NAME_LENGTH} bytes, no control characters); using \"{default_device_name}\"."
+            );
+        }
+    }
+    default_device_name.to_string()
 }
 
 // -----------------------------------------------------------------------------

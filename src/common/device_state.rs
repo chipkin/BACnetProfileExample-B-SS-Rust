@@ -14,8 +14,8 @@
 //!
 //! So every piece of device state a callback needs (the sensors' live values
 //! and Reliability, the Network Port's IP addressing, the configured device
-//! instance and UDP port, the Firmware_Revision string) lives in this one
-//! `once_cell::sync::Lazy<Mutex<DeviceState>>` static. Each callback in
+//! instance, Object_Name and UDP port, the Firmware_Revision string) lives in
+//! this one `once_cell::sync::Lazy<Mutex<DeviceState>>` static. Each callback in
 //! `main.rs` locks it and reads; `main()` writes through the same lock (at
 //! start-up, in the sensor Simulation, and from the interactive keys).
 //!
@@ -35,6 +35,9 @@ use std::sync::{Mutex, MutexGuard};
 pub struct DeviceState {
     /// The BACnet Device instance (`--deviceID`, default 389001).
     pub device_instance: u32,
+    /// The Device's Object_Name (`--deviceName`, default `main.rs`'s
+    /// `DEVICE_NAME`), set once in `main()` before the Device is readable.
+    pub device_name: String,
     /// The BACnet/IP UDP port this device is listening on (`--port`).
     pub bacnet_ip_udp_port: u16,
 
@@ -65,6 +68,7 @@ pub struct DeviceState {
 pub static STATE: Lazy<Mutex<DeviceState>> = Lazy::new(|| {
     Mutex::new(DeviceState {
         device_instance: 389001,
+        device_name: String::new(),
         bacnet_ip_udp_port: 47808,
         analog_input_1_value: 21.5,
         binary_input_1_value: 0,

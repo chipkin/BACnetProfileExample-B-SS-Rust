@@ -30,7 +30,9 @@ in `get_property_character_string` (e.g. `"Bronze"`).
 **Change the device identity before you ship** - vendor ID, vendor name,
 model name, description, firmware revision and device name are all in the
 `CHANGE ALL OF THIS BEFORE YOU SHIP` block in section 1 of `src/main.rs`, with a
-per-field note on each saying what to change it to. That block is the
+per-field note on each saying what to change it to. The device name there is
+only the default: each unit takes its own with `--deviceName` at start-up, as
+it takes its instance with `--deviceID`. That block is the
 authoritative checklist; it is in the source rather than here so it cannot be
 skipped by someone who only reads the code. Keep the application-owned socket
 + `cas_example_helper::register_common_callbacks()` shape, the habit of
@@ -347,6 +349,7 @@ a feature.
 | `ERROR: The CAS BACnet Stack library could not be loaded.` | The file is there but the operating system refused it: built for another OS or architecture (the example wants x64), a truncated copy, or a missing dependency (the Visual C++ runtime on Windows). Rebuild it from the submodule for this machine. |
 | `CAS BACnet Stack version: not loaded ...` in `--version` | The same missing library; `--help` and `--version` still work without it. |
 | `Warning: ignoring invalid --port ...` / `--deviceID ...` | The value is not a whole number in range; the default is used. `--help` lists the options. |
+| `Warning: ignoring invalid --deviceName ...` | The name is empty, longer than 255 bytes, or has a control character; the default name is used. |
 | App prints `Error: Failed to bind UDP port 47808 (Network Port 1).` | Another BACnet program is already using 47808. Stop it, or run with `--port <n>`. |
 | Client sends Who-Is but sees no I-Am | Firewall is blocking UDP 47808, or the client and device are on different subnets (Who-Is is a broadcast). Allow the port; test on the same subnet first. |
 | A WriteProperty you sent is rejected | Correct behaviour - this device is read-only: WriteProperty is not enabled, so the stack answers Reject `unrecognized-service`. |

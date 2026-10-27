@@ -14,15 +14,15 @@ series so far.
 `COMMON_VERSION` in `cas_example_helper.rs`, changelog in
 `src/common/CHANGELOG.md`. The Rust `common/` versions independently of the
 C++/C#/Python/Go `common/` directories - same rules, separate lineage. This
-copy is **1.1.0**.
+copy is **1.2.0**.
 
 ## What's here
 
 | File | What it is |
 |---|---|
-| `cas_example_helper.rs` | The one BACnet/IP socket (`setup_udp()`, `shutdown_udp()`, `set_network_port_instance()`), the receive / send / system-time callbacks (`register_common_callbacks()`; the 6-byte IPv4 connection string, port big-endian, is packed here once; the C++ helper's broadcast rules), `send_i_am()`, `get_local_ipv4()` (the primary interface's address and real subnet mask), the command line (`handle_help_and_version_args()`, `parse_port_arg()`, `parse_device_id_arg()`), the console (`print_version()`, `print_help()`, the one-line `RX` / `TX` frame summary) and the keys (`poll_key()`). |
+| `cas_example_helper.rs` | The one BACnet/IP socket (`setup_udp()`, `shutdown_udp()`, `set_network_port_instance()`), the receive / send / system-time callbacks (`register_common_callbacks()`; the 6-byte IPv4 connection string, port big-endian, is packed here once; the C++ helper's broadcast rules), `send_i_am()`, `get_local_ipv4()` (the primary interface's address and real subnet mask), the command line (`handle_help_and_version_args()` / `handle_help_and_version_args_with_options()`, `parse_port_arg()`, `parse_device_id_arg()`, `parse_device_name_arg()` for `--deviceName`), the console (`print_version()`, `print_help()`, the one-line `RX` / `TX` frame summary) and the keys (`poll_key()`). |
 | `simple_udp.rs` | The UDP socket the application owns: bind, poll for inbound datagrams (non-blocking `recv_from`, no background thread), send. The stack never touches the socket - it pulls datagrams through the receive callback. |
-| `device_state.rs` | The `once_cell::sync::Lazy<Mutex<DeviceState>>` static every `get_property_*` callback in `main.rs` reads from (sensor values, Reliability, IP addressing, device instance, Firmware_Revision). See its module doc. |
+| `device_state.rs` | The `once_cell::sync::Lazy<Mutex<DeviceState>>` static every `get_property_*` callback in `main.rs` reads from (sensor values, Reliability, IP addressing, device instance and Object_Name, Firmware_Revision). See its module doc. |
 | `constants.rs` | The BACnet enumeration values the example needs, under the C++ edition's names (`OBJECT_TYPE_*`, `PROPERTY_IDENTIFIER_*`, `SERVICE_*`, ...). |
 
 ## How main.rs uses it

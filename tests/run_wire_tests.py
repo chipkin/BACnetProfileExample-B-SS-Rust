@@ -3,7 +3,7 @@
 # Public-domain example code (CC0) - see ../LICENSE.
 """Run every B-SS Wire Test, one after another, and report one result.
 
-    python3 tests/run_wire_tests.py [--exe build/BACnetExampleBSS] [--port 47821]
+    python3 tests/run_wire_tests.py [--exe target/release/BACnetExampleBSS] [--port 47825]
 
 Exit code 0 = every check in every script passed.
 """
@@ -18,14 +18,17 @@ sys.path.insert(0, str(REPOSITORY))
 
 import wiretest  # noqa: E402  (the vendored harness at the repository root)
 
-SCRIPTS = ["discovery_test.py", "sensing_test.py", "failure_modes_test.py"]
+sys.path.insert(0, str(TESTS))
+import bss_setup  # noqa: E402  (this port's build output)
+
+SCRIPTS = ["discovery_test.py", "configuration_test.py", "sensing_test.py", "failure_modes_test.py"]
 
 
 def main():
     arguments = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    arguments.add_argument("--exe", default=str(wiretest.default_exe(REPOSITORY, "BACnetExampleBSS")),
-                           help="path to BACnetExampleBSS (default: build/BACnetExampleBSS)")
-    arguments.add_argument("--port", type=int, default=47821, help="the smart sensor's UDP port (default 47821)")
+    arguments.add_argument("--exe", default=bss_setup.default_exe(),
+                           help="path to BACnetExampleBSS (default: target/release/BACnetExampleBSS)")
+    arguments.add_argument("--port", type=int, default=47825, help="the smart sensor's UDP port (default 47825)")
     args = arguments.parse_args()
 
     outcomes = []

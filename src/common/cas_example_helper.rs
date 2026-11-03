@@ -70,6 +70,10 @@ static BOUND_PORT: AtomicU16 = AtomicU16::new(0);
 /// I-Am have to name it. The default matches the series convention of one
 /// Network Port at instance 1.
 static NETWORK_PORT_INSTANCE: AtomicU32 = AtomicU32::new(1);
+/// The last peer that sent to this socket from a UDP port other than the bound
+/// one (for example a test tool on this same PC, which cannot share our port).
+/// See `on_send_message`.
+static PEER: Mutex<Option<(Ipv4Addr, u16)>> = Mutex::new(None);
 
 fn udp() -> std::sync::MutexGuard<'static, SimpleUdp> {
     UDP.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -199,6 +203,12 @@ extern "C" fn on_receive_message(
         };
         let instance = NETWORK_PORT_INSTANCE.load(Ordering::SeqCst);
         let octets = from_ip.octets();
+        // A BACnet/IP broadcast reaches only the bound UDP port, so a tool on
+        // this host on another port would never hear the answer to its Who-Is.
+        // Remember the last such peer; the send callback also unicasts to it.
+        if from_port != BOUND_PORT.load(Ordering::SeqCst) {
+            *PEER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((from_ip, from_port));
+        }
         println!(
             "RX {length} bytes from {from_ip}:{from_port} (Network Port {instance}) - {}",
             summarize_bacnet_frame(&buffer[..length])
@@ -245,6 +255,7 @@ extern "C" fn on_send_message(
             return 0; // not a port this device has a socket for
         }
         let mut is_broadcast = broadcast;
+        let stringless = connection_string.is_null() || connection_string_length == 0;
         let (to_ip, to_port) = if connection_string.is_null() || connection_string_length == 0 {
             is_broadcast = true;
             (local_broadcast_ipv4(), bound_port)
@@ -275,6 +286,21 @@ extern "C" fn on_send_message(
             if is_broadcast { " (broadcast)" } else { "" },
             summarize_bacnet_frame(frame)
         );
+        // Stack 6.x (1e7dffe2b) leaves the address of a broadcast it chooses
+        // itself (the I-Am answering a Who-Is, I-Have, I-Am-Router-To-Network,
+        // Network-Number-Is) to the host, and it went to the subnet broadcast
+        // above. That reaches only the bound UDP port, so also send the same
+        // frame unicast to the last peer that was on another port.
+        if stringless {
+            let peer = *PEER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((peer_ip, peer_port)) = peer {
+                let peer_sent = udp().send(peer_ip, peer_port, frame);
+                println!(
+                    "TX {peer_sent} bytes to {peer_ip}:{peer_port} (peer on another port) (Network Port {network_port_instance}) - {}",
+                    summarize_bacnet_frame(frame)
+                );
+            }
+        }
         sent as u16
     })
     .unwrap_or(0)

@@ -345,7 +345,7 @@ a feature.
 
 | Symptom | Cause / fix |
 |---------|-------------|
-| `ERROR: This example cannot run without the CAS BACnet Stack library.` (exit code 1) | The stack's shared library is in none of the folders listed under `Looked in:`. It is a licensed Chipkin product and is never part of a release. Build it from the submodule (README "Build", a separate step from `cargo build`) and put it next to the executable, or set `CAS_BACNET_STACK_LIBRARY_PATH` to its full path. In a development checkout, building it into `submodules/cas-bacnet-stack/bin/` is enough. |
+| `ERROR: This example cannot run without the CAS BACnet Stack library.` (exit code 1) | The stack's shared library is in none of the folders listed under `Looked in:`. It is a licensed Chipkin product and is never part of a release. Build it from the submodule (README "Build", a separate step from `cargo build`) and put it next to the executable, or set `CAS_BACNET_STACK_LIBRARY_PATH` to its full path. In a development checkout, building it into `submodules/cas-bacnet-stack/dist/` is enough. |
 | `ERROR: The CAS BACnet Stack library could not be loaded.` | The file is there but the operating system refused it: built for another OS or architecture (the example wants x64), a truncated copy, or a missing dependency (the Visual C++ runtime on Windows). Rebuild it from the submodule for this machine. |
 | `CAS BACnet Stack version: not loaded ...` in `--version` | The same missing library; `--help` and `--version` still work without it. |
 | `Warning: ignoring invalid --port ...` / `--deviceID ...` | The value is not a whole number in range; the default is used. `--help` lists the options. |

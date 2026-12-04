@@ -700,7 +700,7 @@ fn stack_library_file_name() -> &'static str {
 ///   2. The run directory: the folder that holds this executable. A release
 ///      ships the executable WITHOUT the library (it is a licensed product), so
 ///      this is where a licensed customer puts it.
-///   3. A development checkout only: submodules/cas-bacnet-stack/bin/, where the
+///   3. A development checkout only: submodules/cas-bacnet-stack/dist/, where the
 ///      submodule's build puts the library, found by walking up from the
 ///      executable's folder (target/release/ -> the repository root). Searched
 ///      only if that folder exists.
@@ -714,7 +714,7 @@ fn stack_library_candidates() -> Vec<PathBuf> {
         candidates.push(run_directory.join(file_name));
         let checkout_bin = run_directory
             .ancestors()
-            .map(|folder| folder.join("submodules").join("cas-bacnet-stack").join("bin"))
+            .map(|folder| folder.join("submodules").join("cas-bacnet-stack").join("dist"))
             .find(|folder| folder.is_dir());
         if let Some(folder) = checkout_bin {
             candidates.push(folder.join(file_name));

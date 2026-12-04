@@ -87,7 +87,7 @@ the bindings this example does not call).
 
 **Workaround (port code, marked):** `load_bacnet_functions()` in
 `src/main.rs` finds the library itself (override variable, the executable's
-folder, the checkout's `submodules/cas-bacnet-stack/bin/`) and opens it with
+folder, the checkout's `submodules/cas-bacnet-stack/dist/`) and opens it with
 `libloading::Library::new` before any binding is touched; only then does it
 set `CAS_BACNET_STACK_LIBRARY_PATH` to that exact file for the adapter. A
 missing library prints the series' missing-library message and exits 1. **When
@@ -97,7 +97,7 @@ the adapter returns the load error, drop the pre-open and use the binding's
 ## Smaller notes
 
 - The adapter's default library path is `./bin/` under the **working
-  directory**, which is neither the run directory nor the checkout's `bin/`.
+  directory**, which is neither the run directory nor the checkout's `submodules/cas-bacnet-stack/dist/`.
   The example therefore always sets the adapter's own override,
   `CAS_BACNET_STACK_LIBRARY_PATH`, to the file it found.
 - The interactive keys are read from stdin byte by byte; on a terminal they

@@ -3,11 +3,11 @@
 # without publishing.
 #
 # Two stages: (1) build the CAS BACnet Stack shared library from the stack submodule into
-# submodules/cas-bacnet-stack/bin/ with the stack's CMake, its only build (the windows-x64-dll
-# preset on Windows, linux-x64-release-shared on Linux, then `cmake --install` into bin/ -
+# submodules/cas-bacnet-stack/dist/ with the stack's CMake, its only build (the windows-x64-dll
+# preset on Windows, linux-x64-release-shared on Linux, then `cmake --install` into dist/ -
 # README "Build"), then (2) `cargo build --release` this project. The stack's Rust adapter is
 # compiled in place from submodules/cas-bacnet-stack/adapters/rust/ and opens the library from
-# that bin/ folder at run time (libloading).
+# that dist/ folder at run time (libloading).
 #
 # A RELEASE SHIPS THE APP, NEVER THE STACK LIBRARY. The stack is built here only to compile and
 # test the example: no CASBACnetStack* library (and no .node addon) goes into any uploaded
@@ -67,7 +67,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build the CAS BACnet Stack library (Windows - CMake preset windows-x64-dll, into the submodule's bin/)
+      - name: Build the CAS BACnet Stack library (Windows - CMake preset windows-x64-dll, into the submodule's dist/)
         if: runner.os == 'Windows'
         shell: pwsh
         working-directory: submodules/cas-bacnet-stack
@@ -78,9 +78,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "windows-x64-dll build failed" }
           cmake --install build-windows-x64-dll --config Release
           if ($LASTEXITCODE -ne 0) { throw "windows-x64-dll install failed" }
-          Get-ChildItem bin\CASBACnetStack_x64_Release.dll
+          Get-ChildItem dist\CASBACnetStack_x64_Release.dll
 
-      - name: Build the CAS BACnet Stack library (Linux - CMake preset linux-x64-release-shared, into the submodule's bin/)
+      - name: Build the CAS BACnet Stack library (Linux - CMake preset linux-x64-release-shared, into the submodule's dist/)
         if: runner.os == 'Linux'
         shell: bash
         working-directory: submodules/cas-bacnet-stack
@@ -90,7 +90,7 @@ jobs:
           cmake --preset linux-x64-release-shared
           cmake --build --preset linux-x64-release-shared
           cmake --install build-linux-x64-release-shared
-          ls -la bin/libCASBACnetStack_x64_Release.so
+          ls -la dist/libCASBACnetStack_x64_Release.so
 
       # Also the only compile gate the stack's Rust adapter has: it is compiled in place here.
       - name: cargo build --release
@@ -163,7 +163,7 @@ jobs:
 
       # The packaged executable, run the way a user runs a release - without the stack library -
       # must stop with the missing-library message and exit 1, never panic. It runs from a folder
-      # outside the checkout, so the development fallback (submodules/cas-bacnet-stack/bin/, where
+      # outside the checkout, so the development fallback (submodules/cas-bacnet-stack/dist/, where
       # this job built the library) cannot find it.
       - name: Packaged app without the stack library -> clear message, exit 1
         shell: bash

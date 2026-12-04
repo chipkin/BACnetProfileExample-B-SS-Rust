@@ -66,10 +66,10 @@ cargo build --release          # -> target/release/BACnetExampleBSS[.exe], 0 war
 `cargo build` does not build the stack's shared library - that is the
 separate CMake step in README "Build". CMake is the stack's only build: it no
 longer has `projects/msvs/` or `projects/linux/` (removed before `6.x` @
-`29b83de6`). `cmake --install` puts the library in the submodule's `bin/`,
+`29b83de6`). `cmake --install` puts the library in the submodule's `dist/`,
 where the example loads it from. Always a customer-interface build, never the
 test-tool library. **Never commit or release the
-stack's DLL / `.so`** - it lives in the submodule's `bin/` (gitignored there),
+stack's DLL / `.so`** - it lives in the submodule's `dist/` (gitignored there),
 the example loads it from there, and
 `git ls-files | grep -iE '\.(dll|so|node|lib|a)$'` must print nothing.
 
@@ -83,7 +83,7 @@ comment beside it saying why.
 ```
 
 The library is looked for in `CAS_BACNET_STACK_LIBRARY_PATH` (if set), then the
-executable's folder, then (a development checkout) `submodules/cas-bacnet-stack/bin/`
+executable's folder, then (a development checkout) `submodules/cas-bacnet-stack/dist/`
 found by walking up from the executable. Missing: the series' message on
 stderr, exit 1, never a panic - and no binding may be called before
 `load_bacnet_functions()` succeeds. `--help` / `--version` work without it. Interactive keys: `h`, `q`,

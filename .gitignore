@@ -3,7 +3,7 @@
 Cargo.lock.bak
 
 # The CAS BACnet Stack library is never committed (and never released): build it
-# from the submodule into submodules/cas-bacnet-stack/bin/ (README "Build").
+# from the submodule into submodules/cas-bacnet-stack/dist/ (README "Build").
 *.dll
 *.so
 *.so.*

@@ -173,7 +173,7 @@ This is a **self-contained** project. It ships:
   (private; requires a license - see above). Its Rust adapter,
   `adapters/rust/cas_bacnet_stack_adapters.rs`, is compiled into this example
   in place; its CMake build produces the shared library, which `cmake --install`
-  puts in its own `bin/` folder.
+  puts in its own `dist/` folder.
 
 ## Prerequisites
 
@@ -198,7 +198,7 @@ Already cloned without `--recursive`? Run `git submodule update --init --recursi
 
 ### 1. Build the CAS BACnet Stack library from the submodule
 
-The library goes into the submodule's own `bin/` folder, and the example loads
+The library goes into the submodule's own `dist/` folder, and the example loads
 it from there at run time. Do not copy it into this repository (it is
 gitignored, and never part of a release).
 
@@ -206,7 +206,7 @@ The stack has **one build, CMake** (`CMakeLists.txt` and `CMakePresets.json`
 in the submodule; its README's "Building and testing" and AGENTS.md
 "Building" list the presets). Each preset builds into
 `submodules/cas-bacnet-stack/build-<preset>/`, and `cmake --install
-build-<preset>` copies the library into the submodule's `bin/`, under exactly
+build-<preset>` copies the library into the submodule's `dist/`, under exactly
 the name the example loads. It is a customer-interface build (no test-tool
 exports). Run the commands from the submodule's folder, because `cmake
 --preset` reads `CMakePresets.json` from the current directory.
@@ -219,7 +219,7 @@ Visual Studio 2022). PowerShell or a Developer Prompt:
 cd submodules\cas-bacnet-stack
 cmake --preset windows-x64-dll
 cmake --build --preset windows-x64-dll-release
-cmake --install build-windows-x64-dll --config Release   # -> bin\CASBACnetStack_x64_Release.dll
+cmake --install build-windows-x64-dll --config Release   # -> dist\CASBACnetStack_x64_Release.dll
 cd ..\..
 ```
 
@@ -233,11 +233,11 @@ static-library name and stays in the build tree; the example does not need it
 cd submodules/cas-bacnet-stack
 cmake --preset linux-x64-release-shared
 cmake --build --preset linux-x64-release-shared
-cmake --install build-linux-x64-release-shared   # -> bin/libCASBACnetStack_x64_Release.so
+cmake --install build-linux-x64-release-shared   # -> dist/libCASBACnetStack_x64_Release.so
 cd ../..
 ```
 
-The stack's own `.gitignore` already ignores `build-*/` and `bin/`, so the
+The stack's own `.gitignore` already ignores `build-*/` and `dist/`, so the
 submodule stays clean. Only the **Release** library is used.
 
 (Before stack `6.x` @ `29b83de6` this README built the DLL with MSBuild from
@@ -267,7 +267,7 @@ call. It looks, in this order:
 1. `CAS_BACNET_STACK_LIBRARY_PATH`, if it is set (the full path of the library
    file - the stack's Rust adapter's own override);
 2. the **run directory** - the folder that holds the executable;
-3. in a development checkout only, `submodules/cas-bacnet-stack/bin/`, found
+3. in a development checkout only, `submodules/cas-bacnet-stack/dist/`, found
    by walking up from the executable's folder (so `target/release/` finds the
    library the submodule build put there - nothing to copy).
 
@@ -402,7 +402,7 @@ python tests/run_wire_tests.py
 
 (`--exe <path>` tests another build, `--port <n>` another UDP port. The
 library is found through the development-checkout fallback,
-`submodules/cas-bacnet-stack/bin/` - no copy next to the executable.) It ends with `ALL WIRE TESTS PASSED`
+`submodules/cas-bacnet-stack/dist/` - no copy next to the executable.) It ends with `ALL WIRE TESTS PASSED`
 (exit 0); about 30 seconds. [tests/README.md](tests/README.md) says what each
 check proves. **Verified on Windows only** (54/54 checks at 1.2.0,
 no `[RETRY]` lines); this port has not been run on Linux. CI

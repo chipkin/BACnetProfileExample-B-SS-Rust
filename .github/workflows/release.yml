@@ -15,7 +15,7 @@
 # metrics and docs, and then checks that; the release job checks again). The packaged
 # executable is run once without the library, and must stop with the series' missing-library
 # message and exit code 1. Licensed users build the library from the submodule and put it next
-# to the executable (README "Run a release").
+# to the executable (README "Run").
 #
 # The CAS BACnet Stack is a PRIVATE git submodule: the repository secret CAS_STACK_PAT must
 # hold a PAT with read access to chipkin/cas-bacnet-stack.
@@ -58,6 +58,9 @@ jobs:
         with:
           submodules: recursive
           token: ${{ secrets.CAS_STACK_PAT || github.token }}
+          # Don't leave the token in .git/config: the job then builds and runs
+          # the pull request's code, which could read it.
+          persist-credentials: false
 
       - name: Stack commit (recorded in metrics.json)
         id: stack
@@ -136,7 +139,7 @@ jobs:
           { echo '### metrics (${{ matrix.os }})'; echo '```json'; cat "${{ matrix.metrics }}"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       # The Wire Tests (tests/README.md): discovery, the readings following the Simulation, and
-      # the Failure Modes, driven over BACnet/IP by Python peers. Python 3 standard library only.
+      # the failure cases, driven over BACnet/IP by Python peers. Python 3 standard library only.
       - name: Wire Tests
         if: runner.os == 'Linux'
         shell: bash

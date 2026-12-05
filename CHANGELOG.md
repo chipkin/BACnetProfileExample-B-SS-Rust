@@ -65,6 +65,10 @@ and this project adheres to
 - **TODO.md** no longer has a section about an internal test tool or the
   fixed adapter defect, and names a stack issue without a link the reader
   cannot open.
+- CI: the checkout no longer leaves the access token in `.git/config`
+  (`persist-credentials: false`). The Wire Tests step's comment no longer uses
+  internal terms, and the header points to the README's "Run" section (it
+  pointed to "Run a release", which moved).
 
 ### Fixed
 

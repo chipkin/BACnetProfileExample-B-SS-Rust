@@ -8,6 +8,24 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- **DeviceCommunicationControl (DM-DCC-B), an extra B-SS does not require.**
+  `src/main.rs` section 4 checks the optional password (empty = none required;
+  the lengths, then every byte, the rule of the C++ edition's
+  `PasswordMatches`) and accepts enable and disable-initiation; the service is
+  enabled and the callback registered through the stack's Rust adapter. The
+  README, PICS and VeriBACnet project files mark it "not required by B-SS".
+- **`--dcc-password <string>`** sets that password at start-up (default empty:
+  no password required). `--help` lists it, and the start-up says when a
+  password is set.
+- **`tests/dcc_test.py`** (copied from the C++ edition): a wrong or missing
+  password is refused with `password-failure`, the deprecated `disable` with
+  `service-request-denied`; disable-initiation and enable with the right
+  password are accepted and the sensor keeps answering. Run by
+  `run_wire_tests.py`; `configuration_test.py` now expects `--dcc-password` in
+  `--help`.
+
 ### Changed
 
 - Updated to CAS BACnet Stack 6.x `83e04a2d` (6.1.2, 2026-12-02).
@@ -42,6 +60,8 @@ and this project adheres to
   README defines the Wire Tests.
 - **TUTORIAL.md** lists what the Network Port and `Reliability` need you to
   serve.
+- **`tests/discovery_test.py`** describes its three named Network Port reads
+  instead of citing issue numbers, in its comments and check messages.
 - **TODO.md** no longer has a section about an internal test tool or the
   fixed adapter defect, and names a stack issue without a link the reader
   cannot open.

@@ -17,10 +17,11 @@ cleverness, and keep it a faithful translation of the C++ `main.cpp`.
 
 ## Layout
 
-- `src/main.rs` - the C++ `main.cpp`'s four sections: 1 configuration
+- `src/main.rs` - the C++ `main.cpp`'s five sections: 1 configuration
   (including the "CHANGE ALL OF THIS BEFORE YOU SHIP" device identity), 2 the
   sensor **simulation** (`sensor_simulation_tick()`), 3 the `get_property_*`
-  callbacks, 4 `main()` (stack load, device and object set-up, the tick loop).
+  callbacks, 4 DeviceCommunicationControl (the extra, DM-DCC-B), 5 `main()`
+  (stack load, device and object set-up, the tick loop).
   It also declares the stack's adapter module, compiled in place (below).
 - `src/common/` - the Rust `common/` helper: `cas_example_helper.rs` (the UDP
   socket's owner, the receive / send / time callbacks, I-Am, IPv4, command
@@ -81,7 +82,7 @@ comment beside it saying why.
 ## Run
 
 ```bash
-./target/release/BACnetExampleBSS [--port 47808] [--deviceID 389001] [--deviceName "Chipkin Example B-SS"]
+./target/release/BACnetExampleBSS [--port 47808] [--deviceID 389001] [--deviceName "Chipkin Example B-SS"] [--dcc-password <string>]
 ```
 
 The library is looked for in `CAS_BACNET_STACK_LIBRARY_PATH` (if set), then the
@@ -97,6 +98,12 @@ stderr, exit 1, never a panic - and no binding may be called before
   series' colour names. Protocol_Revision 30.
 - Implement **only** what the B-SS profile requires, but serve **every required
   property** of each object. WriteProperty stays disabled: a B-SS is read-only.
+  The one exception is DM-DCC-B (DeviceCommunicationControl, `src/main.rs`
+  section 4), an extra every example in the series carries; README and PICS
+  mark it "not required by B-SS". `--dcc-password` is read in `src/main.rs`
+  (`parse_dcc_password_arg()`, `password_matches()`; the Rust `common/` has no
+  password helper and no help hook), and its `--help` text
+  (`print_example_options()`) is printed after the shared help.
 - The sensor simulation is not BACnet code. Its broken-wire hook is
   test-only (`CAS_EXAMPLE_TEST_SENSOR_FAULT_FILE`, an environment variable) -
   never a command-line option or a key.
@@ -104,9 +111,10 @@ stderr, exit 1, never a panic - and no binding may be called before
   prints which call failed and exits non-zero.
 - **Callbacks are plain `extern "C" fn` items, never closures** - the
   registration functions take a bare function pointer. Any state a callback
-  needs lives in `common::device_state::STATE` (reached through `state()`) or
-  a static in `cas_example_helper.rs`, never a `main()`-local. Never hold the
-  `STATE` lock across a `BACnetStack_*` call.
+  needs lives in `common::device_state::STATE` (reached through `state()`), a
+  static in `cas_example_helper.rs`, or (the DeviceCommunicationControl
+  password) `DCC_PASSWORD` in `src/main.rs`, set once in `main()` - never a
+  `main()`-local. Never hold the `STATE` lock across a `BACnetStack_*` call.
 - **Every callback body is wrapped in `std::panic::catch_unwind`**, declining
   (`false` / `0`) on a caught panic: a panic unwinding into the C stack is
   undefined behaviour. Do not remove it to "simplify" a callback.

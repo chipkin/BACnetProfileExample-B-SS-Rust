@@ -19,6 +19,11 @@
 // automatically by the stack) and announces itself with an unsolicited I-Am on
 // start-up.
 //
+// ONE EXTRA, NOT REQUIRED BY B-SS. The example also executes
+// DeviceCommunicationControl (DM-DCC-B, section 4): a management station can
+// tell it to stop and resume initiating messages. A B-SS does not have to; drop
+// section 4 and the lines in main() that name it if yours does not.
+//
 // THE SENSOR SIMULATION. This example has no real sensor, so section 2 below
 // simulates one: the temperature ramps up and down, the binary input toggles and
 // the multi-state input steps through its states, all on a timer. It is not
@@ -31,8 +36,8 @@
 //
 // A B-SS does NOT require WriteProperty, COV, alarms/events, scheduling, or
 // trending - so this example deliberately does NOT enable any of those. That is
-// the whole point of a profile example: implement exactly what the profile
-// asks for, nothing more.
+// the whole point of a profile example: implement what the profile asks for,
+// and mark the one extra (above) as an extra.
 //
 // This is the Rust edition of BACnetProfileExample-B-SS-CPP: same objects, same
 // names, same section layout. It calls the CAS BACnet Stack through the stack's
@@ -61,8 +66,8 @@
 // Interactive keys (handled by the shared helper): h = help, q = quit,
 // u / d = nudge the simulated Analog Input 1 reading by +/-1.1 (on a terminal,
 // press Enter after the key - see common/cas_example_helper.rs poll_key()).
-// Command line: --port <n>, --deviceID <n>, --deviceName <text>, --help,
-// --version.
+// Command line: --port <n>, --deviceID <n>, --deviceName <text>,
+// --dcc-password <string>, --help, --version.
 //
 // All the UDP/stack plumbing lives in common/cas_example_helper.rs so this file
 // can stay focused on the BACnet logic.
@@ -83,7 +88,7 @@ use std::panic::catch_unwind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cas_bacnet_stack_adapters as bacnet;
@@ -142,6 +147,15 @@ Demonstrates DS-RP-B: ReadProperty plus Who-Is/I-Am with read-only sensor object
 // firmware_revision, set in main()).
 const VENDOR_NAME: &str = "Chipkin Automation Systems";
 const MODEL_NAME: &str = "CAS BACnet Stack Example - B-SS";
+
+// DeviceCommunicationControl password (section 4). A management station may
+// include a password with a DeviceCommunicationControl request; the device
+// accepts the command only if it matches. Empty = accept any request (no
+// password required). The default is empty; `--dcc-password <string>` sets it
+// at start-up (main() below). It crosses the wire in PLAINTEXT - a guard
+// against accidents, not a security boundary. In your product, set it from
+// your own configuration.
+const DEFAULT_DCC_PASSWORD: &str = ""; // "" = no password required
 
 // The sensor objects (all instance 1) and their colour names.
 const ANALOG_INPUT_INSTANCE: u32 = 1; // "Bronze"
@@ -622,7 +636,148 @@ extern "C" fn get_property_character_string(
 }
 
 // -----------------------------------------------------------------------------
-// 4. main(): load the stack, create the device and its objects, then run it
+// 4. DeviceCommunicationControl: a password-checked "stop talking"
+//    (DM-DCC-B, an extra - B-SS does not require it)
+//    https://bacnetstack.com/documentation/using-the-stack/device-communication-control/
+//
+// A management station sends DeviceCommunicationControl to tell a device to
+// stop or resume initiating messages - useful to quiet a noisy device during
+// commissioning. The CAS BACnet Stack runs the enable/disable state machine
+// (and the optional re-enable timer); this callback checks the optional
+// password and tells the application what was asked.
+//
+//   enable_disable: 0 = enable (resume), 1 = disable (stop initiating AND
+//                   responding), 2 = disable-initiation (keep responding).
+//   use_time_duration/time_duration: if set, the device auto-re-enables after
+//                   time_duration minutes. The stack handles that timer.
+//
+// Return true to accept. On a false return, set *error_code to the error you
+// mean, on every path. DeviceCommunicationControl sends
+// optional-functionality-not-supported and service-request-denied as SERVICES
+// errors, and any other code as SECURITY / password-failure.
+//
+// NOTE (Protocol_Revision >= 20): the plain "disable" value (1) is DEPRECATED.
+// Even if this callback accepts it, the stack rejects the request with
+// service-request-denied - the standard now expects "disable-initiation" (2)
+// (the device keeps answering reads but stops initiating). So at revision 30
+// only enable (0) and disable-initiation (2) actually take effect.
+// -----------------------------------------------------------------------------
+const DCC_ENABLE: u8 = 0;
+const DCC_DISABLE: u8 = 1;
+const DCC_DISABLE_INITIATION: u8 = 2;
+
+// Not in common/'s constants - defined here. SERVICE_DEVICE_COMMUNICATION_CONTROL
+// is a Services_Supported bit number, like the SERVICE_* constants there.
+const SERVICE_DEVICE_COMMUNICATION_CONTROL: u32 = 17;
+const ERROR_CODE_PASSWORD_FAILURE: u32 = 26;
+const ERROR_CODE_OPTIONAL_FUNCTIONALITY_NOT_SUPPORTED: u32 = 45;
+
+/// The password DeviceCommunicationControl requires, set once in main() from
+/// `--dcc-password` before the callback is registered. A static, because the
+/// callback is a plain `extern "C" fn` and cannot capture a main()-local.
+static DCC_PASSWORD: OnceLock<String> = OnceLock::new();
+
+/// The password check, the same rule as the C++ edition's
+/// CASExampleHelper::PasswordMatches(): an empty required password accepts any
+/// request; otherwise the lengths must match, then every byte (the received
+/// octets against the required password's UTF-8 bytes - never as decoded
+/// strings). The loop does not stop at the first wrong byte, but do not read
+/// that as a security measure: the password crosses the wire in plaintext.
+fn password_matches(received_password: &[u8], required_password: &str) -> bool {
+    let required = required_password.as_bytes();
+    if required.is_empty() {
+        return true; // no password required
+    }
+    if received_password.len() != required.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (received_byte, required_byte) in received_password.iter().zip(required) {
+        difference |= received_byte ^ required_byte;
+    }
+    difference == 0
+}
+
+/// The DeviceCommunicationControl callback (see the section 4 header).
+///
+/// SAFETY of the `unsafe` blocks: `password` points to `password_length`
+/// readable octets (NULL with length 0 when the request has none), and
+/// `error_code` is writable for the duration of the call, per the stack's
+/// documented callback contract.
+extern "C" fn device_communication_control(
+    device_instance: u32,
+    enable_disable: u8,
+    password: *const c_char,
+    password_length: u8,
+    use_time_duration: bool,
+    time_duration: u16,
+    error_code: *mut u32,
+) -> bool {
+    catch_unwind(|| {
+        if device_instance != state().device_instance {
+            // Not our device. Set *error_code on every false return (section 4 header).
+            unsafe { *error_code = ERROR_CODE_OPTIONAL_FUNCTIONALITY_NOT_SUPPORTED };
+            return false;
+        }
+        // The password arrives as password_length octets (no password: NULL, length 0).
+        let received_password: &[u8] = if password.is_null() || password_length == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(password as *const u8, password_length as usize) }
+        };
+        let required_password = DCC_PASSWORD.get().map(String::as_str).unwrap_or(DEFAULT_DCC_PASSWORD);
+        // The password crosses the wire in plaintext: a guard against accidents, not security.
+        if !password_matches(received_password, required_password) {
+            // password-failure: the stack pairs it with Error Class SECURITY (cl. 16.1.1.3.1).
+            println!("DeviceCommunicationControl: REJECTED (password failure)");
+            unsafe { *error_code = ERROR_CODE_PASSWORD_FAILURE };
+            return false;
+        }
+
+        // NOTE: the stack applies the deprecation rule AFTER this callback. For
+        // the deprecated plain "disable" (1) it overrides our acceptance and
+        // answers service-request-denied - so the line we print for that case
+        // reflects the request received, not a state the device entered.
+        let action = match enable_disable {
+            DCC_ENABLE => "enable (resume communication)",
+            DCC_DISABLE => "disable (1) - DEPRECATED, the stack will reject this",
+            DCC_DISABLE_INITIATION => "disable-initiation (keep responding)",
+            _ => "unknown",
+        };
+        if use_time_duration {
+            println!("DeviceCommunicationControl: {action} for {time_duration} minute(s)");
+        } else {
+            println!("DeviceCommunicationControl: {action} (indefinitely)");
+        }
+        // Accept. Nothing to write to *error_code on the success path.
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// `--dcc-password <string>`: the password DeviceCommunicationControl requires
+/// (common/ has no password helper, so this example reads it).
+fn parse_dcc_password_arg(arguments: &[String], default_password: &str) -> String {
+    for index in 1..arguments.len().saturating_sub(1) {
+        if arguments[index] == "--dcc-password" {
+            return arguments[index + 1].clone();
+        }
+    }
+    default_password.to_string()
+}
+
+/// The --help text for the option this example reads itself (the shared helper
+/// lists --help, --version, --deviceID, --deviceName and --port).
+fn print_example_options() {
+    println!("This example's own option:");
+    println!("  --dcc-password <string>");
+    println!("                    The password DeviceCommunicationControl requires.");
+    println!("                    Default \"\" (no password required). It crosses the");
+    println!("                    wire in plaintext: a guard against accidents, not security.");
+}
+
+// -----------------------------------------------------------------------------
+// 5. main(): load the stack, create the device and its objects, then run it
 // -----------------------------------------------------------------------------
 
 /// The stack library's file name on this OS (the stack's CMake shared-library build).
@@ -738,7 +893,13 @@ fn main() -> ExitCode {
     // --help / --version print and exit, so handle them before we bind a socket.
     let arguments: Vec<String> = std::env::args().collect();
     // The last argument lists --deviceName in --help: this example reads it.
+    // The help lists exactly the options this example reads: the shared ones
+    // (with --deviceName), then --dcc-password (section 4).
     if helper::handle_help_and_version_args_with_options(&arguments, APP_NAME, APP_VERSION, true) {
+        if arguments.iter().skip(1).any(|argument| matches!(argument.as_str(), "--help" | "-h" | "/?")) {
+            println!();
+            print_example_options();
+        }
         return ExitCode::SUCCESS;
     }
     if let Err(error) = &stack {
@@ -753,7 +914,13 @@ fn main() -> ExitCode {
         device.device_instance = device_instance;
         device.device_name = device_name.clone();
     }
+    let dcc_password = parse_dcc_password_arg(&arguments, DEFAULT_DCC_PASSWORD);
     helper::print_version(APP_NAME, APP_VERSION);
+    if !dcc_password.is_empty() {
+        // Say THAT a password is set, never what it is.
+        println!("FYI: DeviceCommunicationControl requires a password (--dcc-password).");
+    }
+    let _ = DCC_PASSWORD.set(dcc_password); // main() is the only writer, once
 
     // --- Bind the BACnet/IP socket -------------------------------------------
     // Tell the helper which Network Port object owns the socket it binds. The
@@ -778,7 +945,8 @@ fn main() -> ExitCode {
 
     // --- Register callbacks --------------------------------------------------
     // The transport + time callbacks are shared boilerplate.
-    // The property callbacks are specific to this example (section 3).
+    // The property callbacks (section 3) and the DeviceCommunicationControl
+    // callback (section 4) are specific to this example.
     // https://bacnetstack.com/documentation/api-reference/property-callbacks/
     let registered = helper::register_common_callbacks()
         && bacnet::BACnetStack_RegisterCallbackGetPropertyReal(Some(get_property_real)).is_ok()
@@ -786,7 +954,9 @@ fn main() -> ExitCode {
         && bacnet::BACnetStack_RegisterCallbackGetPropertyUnsignedInteger(Some(get_property_unsigned_integer)).is_ok()
         && bacnet::BACnetStack_RegisterCallbackGetPropertyCharacterString(Some(get_property_character_string)).is_ok()
         && bacnet::BACnetStack_RegisterCallbackGetPropertyBool(Some(get_property_bool)).is_ok()
-        && bacnet::BACnetStack_RegisterCallbackGetPropertyOctetString(Some(get_property_octet_string)).is_ok();
+        && bacnet::BACnetStack_RegisterCallbackGetPropertyOctetString(Some(get_property_octet_string)).is_ok()
+        // DeviceCommunicationControl (section 4) - the extra, DM-DCC-B.
+        && bacnet::BACnetStack_RegisterCallbackDeviceCommunicationControl(Some(device_communication_control)).is_ok();
     if !registered {
         println!("Error: Failed to register the CAS BACnet Stack callbacks.");
         return ExitCode::FAILURE;
@@ -830,6 +1000,14 @@ fn main() -> ExitCode {
         || !ok(bacnet::BACnetStack_SetServiceEnabled(device_instance, SERVICE_I_HAVE, true))
     {
         println!("Error: Failed to enable the discovery services (Who-Is/I-Am, Who-Has/I-Have).");
+        return ExitCode::FAILURE;
+    }
+
+    // DeviceCommunicationControl (DM-DCC-B) - the one extra, not required by
+    // B-SS. Without this the request is rejected as unrecognized-service, even
+    // with the callback registered above.
+    if !ok(bacnet::BACnetStack_SetServiceEnabled(device_instance, SERVICE_DEVICE_COMMUNICATION_CONTROL, true)) {
+        println!("Error: Failed to enable the DeviceCommunicationControl service.");
         return ExitCode::FAILURE;
     }
 

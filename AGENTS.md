@@ -9,16 +9,17 @@ Guidance for AI coding agents working in this repository. See
 A **tutorial** Rust example that implements the BACnet **B-SS (Smart Sensor)**
 device profile using the CAS BACnet Stack through the stack's own Rust adapter
 (`libloading`, run-time symbol lookup). It is the Rust port of
-`BACnetProfileExample-B-SS-CPP` (v1.3.0) - same Device, objects, properties,
-Simulation, Failure Modes, test-only hook and command line - and the C++
+`BACnetProfileExample-B-SS-CPP` - same Device, objects, properties, sensor
+simulation (and its broken wire), test-only hook and command line - and the C++
 edition's Wire Tests run against it unchanged. The code must read like a
 tutorial a customer can learn from and copy-paste. Favour clarity over
 cleverness, and keep it a faithful translation of the C++ `main.cpp`.
 
 ## Layout
 
-- `src/main.rs` - the C++ `main.cpp`'s four sections: 1 configuration, 2 the
-  sensor **Simulation** (`sensor_simulation_tick()`), 3 the `get_property_*`
+- `src/main.rs` - the C++ `main.cpp`'s four sections: 1 configuration
+  (including the "CHANGE ALL OF THIS BEFORE YOU SHIP" device identity), 2 the
+  sensor **simulation** (`sensor_simulation_tick()`), 3 the `get_property_*`
   callbacks, 4 `main()` (stack load, device and object set-up, the tick loop).
   It also declares the stack's adapter module, compiled in place (below).
 - `src/common/` - the Rust `common/` helper: `cas_example_helper.rs` (the UDP
@@ -34,7 +35,7 @@ cleverness, and keep it a faithful translation of the C++ `main.cpp`.
   objects-and-properties block is generated from `docs/objects.json` by the
   series tool. Update `objects.json` with any callback change.
 - `submodules/cas-bacnet-stack/` - the CAS BACnet Stack (private submodule,
-  Stack Pin `6.x` @ `69b6249f`). **Never edit anything under it.**
+  pinned to `6.x` @ `69b6249f`). **Never edit anything under it.**
 - `TODO.md` - known stack/adapter defects this example works around.
 
 ## The adapter rule
@@ -49,8 +50,9 @@ inside the submodule confirms it is current). The one `#[allow(dead_code)]`
 on that `mod` line is there because this example calls a handful of its 245
 bindings. If the adapter is missing something or misbehaves, do not patch the
 submodule: put the smallest workaround in this example's own code, marked
-`WORKAROUND - ADAPTER DEFECT`, and record it in TODO.md. There is one today
-(`load_bacnet_functions()` in `src/main.rs`, cas-bacnet-stack#3970).
+`WORKAROUND - ADAPTER DEFECT`, and record it in TODO.md. There is none today:
+`load_bacnet_functions()` in `src/main.rs` finds the library itself (this
+example's search order) and then calls the adapter's own `load()`.
 
 ## Build
 
@@ -95,7 +97,7 @@ stderr, exit 1, never a panic - and no binding may be called before
   series' colour names. Protocol_Revision 30.
 - Implement **only** what the B-SS profile requires, but serve **every required
   property** of each object. WriteProperty stays disabled: a B-SS is read-only.
-- The Simulation is outside the BACnet Surface. Its broken-wire hook is
+- The sensor simulation is not BACnet code. Its broken-wire hook is
   test-only (`CAS_EXAMPLE_TEST_SENSOR_FAULT_FILE`, an environment variable) -
   never a command-line option or a key.
 - Every stack call's return value is checked (`ok(...)` in `main()`); a failure
@@ -115,7 +117,7 @@ stderr, exit 1, never a panic - and no binding may be called before
   `State_Text` branch).
 - The 6-byte IPv4 connection string (4 octets + big-endian port) is packed only
   in `src/common/cas_example_helper.rs`.
-- Console output follows the C++ `common/` 3.4.0 conventions: the three
+- Console output follows the C++ `common/` conventions: the three
   version lines, `FYI:` / `Warning:` / `Error:` prefixes, one `RX` / `TX` line
   per frame, the `ready` line. The Wire Tests match on some of these.
 - Present tense only: no comment or doc references a previous version of this

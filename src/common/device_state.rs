@@ -17,7 +17,7 @@
 //! instance, Object_Name and UDP port, the Firmware_Revision string) lives in
 //! this one `once_cell::sync::Lazy<Mutex<DeviceState>>` static. Each callback in
 //! `main.rs` locks it and reads; `main()` writes through the same lock (at
-//! start-up, in the sensor Simulation, and from the interactive keys).
+//! start-up, in the sensor simulation, and from the interactive keys).
 //!
 //! A `std::sync::Mutex` is correct here because the CAS BACnet Stack is
 //! single-threaded by contract - the callbacks run inside
@@ -42,7 +42,7 @@ pub struct DeviceState {
     pub bacnet_ip_udp_port: u16,
 
     /// The sensor objects' live values. The callbacks only ever hand these
-    /// back; the sensor Simulation (`main.rs` section 2) is the only thing
+    /// back; the sensor simulation (`main.rs` section 2) is the only thing
     /// that changes them. On a real device your hardware sampling does.
     pub analog_input_1_value: f32,       // degrees Celsius
     pub binary_input_1_value: u32,       // 0 = inactive, 1 = active

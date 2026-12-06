@@ -69,6 +69,8 @@ and this project adheres to
   (`persist-credentials: false`). The Wire Tests step's comment no longer uses
   internal terms, and the header points to the README's "Run" section (it
   pointed to "Run a release", which moved).
+- docs/PICS.md gives Firmware Revision 6.1.2.0, the stack this example is built
+  on.
 
 ### Fixed
 
@@ -80,6 +82,13 @@ and this project adheres to
   `"undefined"` (and TUTORIAL.md that a missed `Present_Value` reads back as
   `value-not-initialized`); with this stack they read back as
   `"Object <type>,<instance>"` and `read-access-denied`.
+- **The VeriBACnet project matches this build again**, so its 7.1.1 and 7.1.3
+  pass (they failed). The device snapshot is re-captured; the EPICS and IUT
+  description give Firmware_Revision 6.1.2.0 (they had 6.0.23.0), and the EPICS
+  lists the Network Port's BBMD_Accept_FD_Registrations,
+  BBMD_Broadcast_Distribution_Table and BBMD_Foreign_Device_Table, which stack
+  6.1.2 lists on every BACnet/IP port it can make a BBMD (Table 12-71.3,
+  footnote 4).
 
 ## [1.2.1] - 2026-11-02
 

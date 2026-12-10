@@ -9,17 +9,19 @@ Guidance for AI coding agents working in this repository. See
 A **tutorial** Rust example that implements the BACnet **B-SS (Smart Sensor)**
 device profile using the CAS BACnet Stack through the stack's own Rust adapter
 (`libloading`, run-time symbol lookup). It is the Rust port of
-`BACnetProfileExample-B-SS-CPP` (v1.3.0) - same Device, objects, properties,
-Simulation, Failure Modes, test-only hook and command line - and the C++
+`BACnetProfileExample-B-SS-CPP` - same Device, objects, properties, sensor
+simulation (and its broken wire), test-only hook and command line - and the C++
 edition's Wire Tests run against it unchanged. The code must read like a
 tutorial a customer can learn from and copy-paste. Favour clarity over
 cleverness, and keep it a faithful translation of the C++ `main.cpp`.
 
 ## Layout
 
-- `src/main.rs` - the C++ `main.cpp`'s four sections: 1 configuration, 2 the
-  sensor **Simulation** (`sensor_simulation_tick()`), 3 the `get_property_*`
-  callbacks, 4 `main()` (stack load, device and object set-up, the tick loop).
+- `src/main.rs` - the C++ `main.cpp`'s five sections: 1 configuration
+  (including the "CHANGE ALL OF THIS BEFORE YOU SHIP" device identity), 2 the
+  sensor **simulation** (`sensor_simulation_tick()`), 3 the `get_property_*`
+  callbacks, 4 DeviceCommunicationControl (the extra, DM-DCC-B), 5 `main()`
+  (stack load, device and object set-up, the tick loop).
   It also declares the stack's adapter module, compiled in place (below).
 - `src/common/` - the Rust `common/` helper: `cas_example_helper.rs` (the UDP
   socket's owner, the receive / send / time callbacks, I-Am, IPv4, command
@@ -34,7 +36,7 @@ cleverness, and keep it a faithful translation of the C++ `main.cpp`.
   objects-and-properties block is generated from `docs/objects.json` by the
   series tool. Update `objects.json` with any callback change.
 - `submodules/cas-bacnet-stack/` - the CAS BACnet Stack (private submodule,
-  Stack Pin `6.x` @ `69b6249f`). **Never edit anything under it.**
+  pinned to `6.x` @ `69b6249f`). **Never edit anything under it.**
 - `TODO.md` - known stack/adapter defects this example works around.
 
 ## The adapter rule
@@ -49,8 +51,9 @@ inside the submodule confirms it is current). The one `#[allow(dead_code)]`
 on that `mod` line is there because this example calls a handful of its 245
 bindings. If the adapter is missing something or misbehaves, do not patch the
 submodule: put the smallest workaround in this example's own code, marked
-`WORKAROUND - ADAPTER DEFECT`, and record it in TODO.md. There is one today
-(`load_bacnet_functions()` in `src/main.rs`, cas-bacnet-stack#3970).
+`WORKAROUND - ADAPTER DEFECT`, and record it in TODO.md. There is none today:
+`load_bacnet_functions()` in `src/main.rs` finds the library itself (this
+example's search order) and then calls the adapter's own `load()`.
 
 ## Build
 
@@ -66,10 +69,10 @@ cargo build --release          # -> target/release/BACnetExampleBSS[.exe], 0 war
 `cargo build` does not build the stack's shared library - that is the
 separate CMake step in README "Build". CMake is the stack's only build: it no
 longer has `projects/msvs/` or `projects/linux/` (removed before `6.x` @
-`29b83de6`). `cmake --install` puts the library in the submodule's `bin/`,
+`29b83de6`). `cmake --install` puts the library in the submodule's `dist/`,
 where the example loads it from. Always a customer-interface build, never the
 test-tool library. **Never commit or release the
-stack's DLL / `.so`** - it lives in the submodule's `bin/` (gitignored there),
+stack's DLL / `.so`** - it lives in the submodule's `dist/` (gitignored there),
 the example loads it from there, and
 `git ls-files | grep -iE '\.(dll|so|node|lib|a)$'` must print nothing.
 
@@ -79,11 +82,11 @@ comment beside it saying why.
 ## Run
 
 ```bash
-./target/release/BACnetExampleBSS [--port 47808] [--deviceID 389001] [--deviceName "Chipkin Example B-SS"]
+./target/release/BACnetExampleBSS [--port 47808] [--deviceID 389001] [--deviceName "Chipkin Example B-SS"] [--dcc-password <string>]
 ```
 
 The library is looked for in `CAS_BACNET_STACK_LIBRARY_PATH` (if set), then the
-executable's folder, then (a development checkout) `submodules/cas-bacnet-stack/bin/`
+executable's folder, then (a development checkout) `submodules/cas-bacnet-stack/dist/`
 found by walking up from the executable. Missing: the series' message on
 stderr, exit 1, never a panic - and no binding may be called before
 `load_bacnet_functions()` succeeds. `--help` / `--version` work without it. Interactive keys: `h`, `q`,
@@ -95,16 +98,23 @@ stderr, exit 1, never a panic - and no binding may be called before
   series' colour names. Protocol_Revision 30.
 - Implement **only** what the B-SS profile requires, but serve **every required
   property** of each object. WriteProperty stays disabled: a B-SS is read-only.
-- The Simulation is outside the BACnet Surface. Its broken-wire hook is
+  The one exception is DM-DCC-B (DeviceCommunicationControl, `src/main.rs`
+  section 4), an extra every example in the series carries; README and PICS
+  mark it "not required by B-SS". `--dcc-password` is read in `src/main.rs`
+  (`parse_dcc_password_arg()`, `password_matches()`; the Rust `common/` has no
+  password helper and no help hook), and its `--help` text
+  (`print_example_options()`) is printed after the shared help.
+- The sensor simulation is not BACnet code. Its broken-wire hook is
   test-only (`CAS_EXAMPLE_TEST_SENSOR_FAULT_FILE`, an environment variable) -
   never a command-line option or a key.
 - Every stack call's return value is checked (`ok(...)` in `main()`); a failure
   prints which call failed and exits non-zero.
 - **Callbacks are plain `extern "C" fn` items, never closures** - the
   registration functions take a bare function pointer. Any state a callback
-  needs lives in `common::device_state::STATE` (reached through `state()`) or
-  a static in `cas_example_helper.rs`, never a `main()`-local. Never hold the
-  `STATE` lock across a `BACnetStack_*` call.
+  needs lives in `common::device_state::STATE` (reached through `state()`), a
+  static in `cas_example_helper.rs`, or (the DeviceCommunicationControl
+  password) `DCC_PASSWORD` in `src/main.rs`, set once in `main()` - never a
+  `main()`-local. Never hold the `STATE` lock across a `BACnetStack_*` call.
 - **Every callback body is wrapped in `std::panic::catch_unwind`**, declining
   (`false` / `0`) on a caught panic: a panic unwinding into the C stack is
   undefined behaviour. Do not remove it to "simplify" a callback.
@@ -115,7 +125,7 @@ stderr, exit 1, never a panic - and no binding may be called before
   `State_Text` branch).
 - The 6-byte IPv4 connection string (4 octets + big-endian port) is packed only
   in `src/common/cas_example_helper.rs`.
-- Console output follows the C++ `common/` 3.4.0 conventions: the three
+- Console output follows the C++ `common/` conventions: the three
   version lines, `FYI:` / `Warning:` / `Error:` prefixes, one `RX` / `TX` line
   per frame, the `ready` line. The Wire Tests match on some of these.
 - Present tense only: no comment or doc references a previous version of this

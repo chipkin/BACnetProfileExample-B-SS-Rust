@@ -352,8 +352,9 @@ pub fn send_i_am(device_instance: u32) -> bool {
 // -----------------------------------------------------------------------------
 
 /// Whether main() has loaded the CAS BACnet Stack. Until it has, no binding
-/// may be called: the stack's Rust adapter panics on a missing library
-/// (cas-bacnet-stack#3970).
+/// may be called: the stack's Rust adapter opens the library only once, at its
+/// first call, so a call before main() has chosen the file would fix the load
+/// to the adapter's default path.
 static STACK_LOADED: AtomicBool = AtomicBool::new(false);
 
 /// Record that the CAS BACnet Stack library is loaded (main() calls this).

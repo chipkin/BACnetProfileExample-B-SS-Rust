@@ -4,13 +4,12 @@
 // =============================================================================
 // BACnet Profile Example - B-SS (BACnet Smart Sensor) - Rust
 //
-// The Rust translation of BACnetProfileExample-B-SS-CPP's main.cpp (v1.3.0):
-// same device, same objects, same sensor Simulation, same test-only hook, same
-// command line - its Wire Tests (tests/) run unchanged against this program.
+// This example shows the *minimum* needed to implement the BACnet "B-SS"
+// (Smart Sensor) device profile with the CAS BACnet Stack.
 //
 // "A B-SS is a simple sensing device with very limited resources." (ANSI/ASHRAE
-// 135-2024, Annex L.4.5). Its Profile Function is the one Data Sharing line of
-// that clause: "Ability to provide values for any of its BACnet objects upon
+// 135-2024, Annex L.4.5). What it is for is the one Data Sharing line of that
+// clause: "Ability to provide values for any of its BACnet objects upon
 // request" - a client reads the sensor and gets what it is measuring NOW. Its
 // only mandatory service is:
 //
@@ -20,20 +19,30 @@
 // automatically by the stack) and announces itself with an unsolicited I-Am on
 // start-up.
 //
-// SIMULATION. This example has no real sensor, so section 2 below is a sensor
-// Simulation that stands in for the physical world: the temperature ramps up and
-// down, the binary input toggles and the multi-state input steps through its
-// states, all on a timer. It is NOT part of the BACnet Surface - on a real device
-// you replace sensor_simulation_tick() with your hardware sampling. The
-// Simulation also has one Failure Mode: a broken sensor wire, which this device
-// reports the BACnet way, as Reliability OPEN_LOOP and the FAULT bit of
-// Status_Flags (cl. 12.2.7, 12.2.9). A Wire Test breaks the "wire" through a
-// test-only hook (SENSOR_FAULT_FILE_VARIABLE below); nothing on the network can.
+// ONE EXTRA, NOT REQUIRED BY B-SS. The example also executes
+// DeviceCommunicationControl (DM-DCC-B, section 4): a management station can
+// tell it to stop and resume initiating messages. A B-SS does not have to; drop
+// section 4 and the lines in main() that name it if yours does not.
+//
+// THE SENSOR SIMULATION. This example has no real sensor, so section 2 below
+// simulates one: the temperature ramps up and down, the binary input toggles and
+// the multi-state input steps through its states, all on a timer. It is not
+// BACnet code - on a real device you replace sensor_simulation_tick() with your
+// hardware sampling. The simulated sensor can also break: a broken sensor wire,
+// which this device reports the BACnet way, as Reliability OPEN_LOOP and the
+// FAULT bit of Status_Flags (cl. 12.2.7, 12.2.9). The tests in tests/ break the
+// "wire" through a test-only hook (SENSOR_FAULT_FILE_VARIABLE below); nothing on
+// the network can.
 //
 // A B-SS does NOT require WriteProperty, COV, alarms/events, scheduling, or
 // trending - so this example deliberately does NOT enable any of those. That is
-// the whole point of a profile example: implement exactly what the profile
-// asks for, nothing more.
+// the whole point of a profile example: implement what the profile asks for,
+// and mark the one extra (above) as an extra.
+//
+// This is the Rust edition of BACnetProfileExample-B-SS-CPP: same objects, same
+// names, same section layout. It calls the CAS BACnet Stack through the stack's
+// own Rust adapter; README.md "How the Rust binding differs" explains what that
+// changes.
 //
 // The device exposes three read-only sensor objects plus the Network Port
 // object that every BACnet device must have. Each object is given a colour name
@@ -57,21 +66,8 @@
 // Interactive keys (handled by the shared helper): h = help, q = quit,
 // u / d = nudge the simulated Analog Input 1 reading by +/-1.1 (on a terminal,
 // press Enter after the key - see common/cas_example_helper.rs poll_key()).
-// Command line: --port <n>, --deviceID <n>, --deviceName <text>, --help,
-// --version.
-//
-// WHAT IS DIFFERENT FROM THE C++ EDITION, AND WHY:
-//   - The stack is loaded at run time through the stack's own Rust adapter,
-//     compiled IN PLACE from the submodule (the `mod cas_bacnet_stack_adapters`
-//     below): `libloading`, every symbol looked up at its first call - the
-//     Rust equivalent of the C++ edition's LoadBACnetFunctions() in DLL mode.
-//   - BACnetStack_RegisterCallback*() takes a plain `extern "C" fn`, not a
-//     closure, so every callback is a free-standing function that reads the
-//     device's state from one static (common/device_state.rs) instead of the
-//     C++ edition's g_* globals.
-//   - A Rust panic must never unwind into the C stack, so every callback body
-//     runs inside std::panic::catch_unwind and declines (returns false,
-//     errorCode untouched) if it panics.
+// Command line: --port <n>, --deviceID <n>, --deviceName <text>,
+// --dcc-password <string>, --help, --version.
 //
 // All the UDP/stack plumbing lives in common/cas_example_helper.rs so this file
 // can stay focused on the BACnet logic.
@@ -92,7 +88,7 @@ use std::panic::catch_unwind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use cas_bacnet_stack_adapters as bacnet;
@@ -101,10 +97,10 @@ use common::constants::*;
 use common::device_state::state;
 
 // -----------------------------------------------------------------------------
-// 1. Example + device configuration
+// 1. Configuration: the device's identity, its objects and their values
 // -----------------------------------------------------------------------------
 const APP_NAME: &str = "BACnet B-SS (Smart Sensor) Example - Rust";
-const APP_VERSION: &str = "1.2.1";
+const APP_VERSION: &str = "1.3.0\";
 
 // The device instance. BACnet requires this to be configurable, so it defaults
 // to 389001 and can be overridden on the command line with --deviceID. Keep it
@@ -120,6 +116,8 @@ const DEFAULT_DEVICE_INSTANCE: u32 = 389001;
 //
 // This block is the ship checklist. Every constant below has a note saying what
 // to change it to; nothing here is safe to leave at its example value.
+// The full checklist for a new device:
+//   https://bacnetstack.com/documentation/getting-started/new-device-checklist/
 // -----------------------------------------------------------------------------
 
 // Your BACnet Vendor Identifier. 389 = Chipkin Automation Systems; change this
@@ -128,16 +126,12 @@ const DEFAULT_DEVICE_INSTANCE: u32 = 389001;
 // Update VENDOR_NAME below to match.
 const VENDOR_IDENTIFIER: u32 = 389;
 
-// The Device object's Object_Name - the DEFAULT one.
-//
-// THIS IS THE ONE THAT WILL BITE YOU. Object_Name must be unique across the
-// whole BACnet internetwork (cl. 12.1.1.4), so it must be per-unit
-// configurable, exactly like the instance. This example takes it at start-up
-// with --deviceName <text> (common/ parse_device_name_arg(), read into the
-// device state's device_name in main()); DEVICE_NAME is only what a unit
-// announces when nobody configured it. Ship two units without --deviceName and
-// BOTH announce the same Object_Name - a spec violation, and a hard BTL
-// failure. In your product, configure the name per unit (a serial number, DIP
+// The Device object's Object_Name - the DEFAULT one. Object_Name must be unique
+// across the whole BACnet internetwork (cl. 12.1.1.4), so, like the instance, it
+// must be configurable per unit. This example takes it at start-up with
+// --deviceName <text>; DEVICE_NAME is only what a unit announces when nobody
+// configured it, and two such units would share a name, which the standard
+// forbids. In your product, configure the name per unit (a serial number, DIP
 // switches, a config file, or this argument) and change the default below to
 // something that says "not configured yet".
 const DEVICE_NAME: &str = "Chipkin Example B-SS";
@@ -147,19 +141,21 @@ const DEVICE_NAME: &str = "Chipkin Example B-SS";
 const DEVICE_DESCRIPTION: &str = "Chipkin CAS BACnet Stack example - B-SS (Smart Sensor) profile. \
 Demonstrates DS-RP-B: ReadProperty plus Who-Is/I-Am with read-only sensor objects.";
 
-// Device identity strings (read by clients, and used to populate I-Am).
-//   VENDOR_NAME - your company name; it must match VENDOR_IDENTIFIER above.
-//   MODEL_NAME  - your model designation. This is what a building operator reads
-//                 to identify your device in a discovery tool.
-// Application_Software_Version (12) is just APP_VERSION - one source of truth,
-// so it can never drift from what --version / the start-up banner prints.
-// Firmware_Revision (44) names the underlying platform/stack, not this
-// example's own version: it is built at start-up from the stack's own
-// BACnetStack_GetAPI*Version() calls (the same ones the banner's
-// "CAS BACnet Stack version" line uses) into the device state's
-// firmware_revision, right after the stack loads.
+// VENDOR_NAME must match VENDOR_IDENTIFIER; MODEL_NAME is what an operator reads
+// to identify your device. Application_Software_Version serves APP_VERSION, and
+// Firmware_Revision serves the stack's version (the device state's
+// firmware_revision, set in main()).
 const VENDOR_NAME: &str = "Chipkin Automation Systems";
 const MODEL_NAME: &str = "CAS BACnet Stack Example - B-SS";
+
+// DeviceCommunicationControl password (section 4). A management station may
+// include a password with a DeviceCommunicationControl request; the device
+// accepts the command only if it matches. Empty = accept any request (no
+// password required). The default is empty; `--dcc-password <string>` sets it
+// at start-up (main() below). It crosses the wire in PLAINTEXT - a guard
+// against accidents, not a security boundary. In your product, set it from
+// your own configuration.
+const DEFAULT_DCC_PASSWORD: &str = ""; // "" = no password required
 
 // The sensor objects (all instance 1) and their colour names.
 const ANALOG_INPUT_INSTANCE: u32 = 1; // "Bronze"
@@ -170,11 +166,10 @@ const MULTI_STATE_INPUT_NUMBER_OF_STATES: u32 = 3;
 // The Network Port object - every BACnet device must have one. It represents
 // the BACnet/IP port this device communicates on.
 const NETWORK_PORT_INSTANCE: u32 = 1; // "Vermilion"
-const MAX_APDU_LENGTH: u32 = 1476; // BACnet/IP APDU length
 
 // The sensor objects' live values, the Network Port's BACnet/IP addressing and
 // Analog Input 1's Reliability live in common/device_state.rs (STATE): the
-// callbacks in section 3 only ever hand them back; section 2 (the Simulation)
+// callbacks in section 3 only ever hand them back; section 2 (the simulation)
 // is the only thing that changes the sensor values. On a real device your
 // hardware sampling updates them instead.
 //
@@ -188,7 +183,7 @@ const RELIABILITY_NO_FAULT_DETECTED: u32 = 0;
 const RELIABILITY_OPEN_LOOP: u32 = 4;
 
 // -----------------------------------------------------------------------------
-// 2. The sensor Simulation (NOT part of the BACnet Surface)
+// 2. The sensor simulation: changes the readings once a second (not BACnet code)
 //
 // Stands in for the physical world. Once a second:
 //   - Analog Input 1 moves 0.5 C, ramping up to 26.0 and back down to 18.0
@@ -198,10 +193,10 @@ const RELIABILITY_OPEN_LOOP: u32 = 4;
 //
 // The broken wire is a TEST-ONLY hook, not a feature: when the environment
 // variable named by SENSOR_FAULT_FILE_VARIABLE names a file, the wire counts as
-// broken for as long as that file exists. A Wire Test creates and deletes the
-// file to break and repair the sensor. While the wire is broken the reading
-// freezes at its last good value (a dead wire measures nothing new) and
-// Reliability reads OPEN_LOOP; once the file is gone the reading resumes and
+// broken for as long as that file exists. tests/failure_modes_test.py creates
+// and deletes the file to break and repair the sensor. While the wire is broken
+// the reading freezes at its last good value (a dead wire measures nothing new)
+// and Reliability reads OPEN_LOOP; once the file is gone the reading resumes and
 // Reliability returns to NO_FAULT_DETECTED. On a real device, set Reliability
 // from your hardware's own diagnostics (an ADC reading on the rails, a sensor
 // that stopped answering, ...).
@@ -213,8 +208,7 @@ const ANALOG_INPUT_STEP: f32 = 0.5;
 const BINARY_INPUT_TOGGLE_SECONDS: u64 = 3;
 const MULTI_STATE_INPUT_STEP_SECONDS: u64 = 4;
 
-/// The Simulation's own bookkeeping (the C++ edition's function-local
-/// statics). Created when the main loop starts.
+/// The simulation's own bookkeeping. Created when the main loop starts.
 struct SensorSimulation {
     sensor_fault_file: Option<PathBuf>, // read once at start-up; None = no hook
     started: Instant,
@@ -272,67 +266,33 @@ fn sensor_simulation_tick(simulation: &mut SensorSimulation) {
 }
 
 // -----------------------------------------------------------------------------
-// 3. Property "get" callbacks
+// 3. Property Get callbacks: answer a client's ReadProperty
+//    https://bacnetstack.com/documentation/using-the-stack/serving-property-values/
 //
-// The stack calls these when a client reads a property. For each data type the
-// stack uses a separate callback. We return true (and fill *value) when we
-// recognise the (object, property) pair, and false otherwise.
+// The stack calls these when a client reads a property, one callback per data
+// type. Return true (and fill *value) for an (object, property) pair you serve,
+// and false for anything else.
 //
-// THE errorCode OUT-PARAMETER. Every Get callback ends with an error_code
-// pointer. The stack PRESETS it to success (84) before the call, and reads it
-// only if you return false. That gives a declining callback two distinct
-// meanings:
+// A false return is not always an error on the wire. The stack answers an error
+// only for the few properties it will not invent (Present_Value,
+// Number_Of_States, Relinquish_Default, Local_Date, Local_Time). For any other
+// property it substitutes a default: Object_Name "Object <type>,<instance>",
+// Units no-units, otherwise a zero value. Required Device properties such as
+// Max_APDU_Length_Accepted are answered that way, so do not end a callback with
+// an error. The last argument, error_code, is read only when you return false:
+// set it only where this device knows the read is wrong (here, only State_Text
+// with an index past the end).
 //
-//   1. return false and LEAVE *error_code ALONE -> "I have no opinion on this
-//      property." The stack falls back to its own handling (see below).
-//   2. return false and SET *error_code         -> "This read fails, with THIS
-//      BACnet error." The client gets exactly that Error-PDU.
+// Adding an object? Most callbacks match on type AND instance, so a new instance
+// falls through them silently. TUTORIAL.md "Add a second analog input" lists
+// every edit, and why the result must be read back and compared.
 //
-// Option 2 is new (CAS BACnet Stack issue #974); before it, a Get callback had
-// no way to name an error at all. Do not reach for it reflexively - option 1 is
-// still the right answer most of the time, for the reason in the next paragraph.
-//
-// WHAT false-WITHOUT-AN-ERROR-CODE ACTUALLY DOES - the most important paragraph
-// in this file, and the opposite of what most people assume. It does NOT
-// reliably produce a BACnet error. The stack errors only for the handful of
-// properties it refuses to invent: Present_Value, Number_Of_States,
-// Relinquish_Default, Local_Date, Local_Time, and a Network Port's APDU_Length
-// (declining one of those reads back as Error: read-access-denied).
-// For EVERYTHING ELSE, a false return means the stack SILENTLY SUBSTITUTES a
-// default:
-//     Object_Name -> the literal string "undefined"
-//     Units       -> no-units (95)
-//     otherwise   -> a datatype zero-value
-//
-// AND THAT FALLBACK IS LORE-BEARING, WHICH IS WHY WE DO NOT "FIX" IT HERE.
-// It is tempting to end every callback with *error_code = unknown-property so
-// nothing is ever silently invented. That breaks the device. The stack relies on
-// the decline-and-fabricate path to answer required properties the application
-// is not expected to serve - the Device's Max_APDU_Length_Accepted, APDU_Timeout
-// and Number_Of_APDU_Retries among them. Name an error on the catch-all return
-// and those required properties start failing instead of answering.
-// So: set *error_code ONLY where THIS device knows the read is wrong. There is
-// exactly one such case below (State_Text with an out-of-range array index); the
-// catch-all `false` at the end of each callback deliberately leaves error_code
-// alone.
-//
-// ADDING AN OBJECT? READ THIS FIRST.
-// These callbacks are not uniformly strict:
-//   - get_property_real / get_property_enumerated / get_property_unsigned_integer
-//     match on object type AND INSTANCE (e.g. object_instance ==
-//     ANALOG_INPUT_INSTANCE). A new instance falls through every one of them.
-//   - get_property_bool matches on TYPE ONLY, so a new instance gets
-//     Out_Of_Service for free.
-// So a half-added object does NOT fail loudly. Its Present_Value errors (that one
-// is in the list above) - but its Object_Name reads back as "undefined" and its
-// Units as no-units, with no error at all. Add two objects that way and BOTH
-// report Object_Name "undefined": duplicate object names within one device, a
-// spec violation and a hard BTL failure, which every scan tool shows you as a
-// healthy object.
-//
-// So: when you add an instance, walk EVERY callback below, then read back every
-// required property of the new object and DIFF IT against the existing one. The
-// TUTORIAL's "Add a second analog input" recipe lists the edits.
+// Rust: each callback is a plain `extern "C" fn` (the stack takes a bare function
+// pointer, not a closure), so it reads the device's values from one static,
+// common/device_state.rs, through state(). A panic must never unwind into the
+// stack, so every body runs inside std::panic::catch_unwind and declines
+// (returns false, error_code untouched) if it panics. The callback types:
+//    https://bacnetstack.com/documentation/api-reference/callbacks/
 //
 // SAFETY of the `unsafe` writes below: every pointer the stack passes (value,
 // error_code, value_element_count, encoding_type) is valid and writable for the
@@ -348,7 +308,7 @@ extern "C" fn get_property_real(
     value: *mut f32,
     _use_array_index: bool,
     _property_array_index: u32,
-    _error_code: *mut u32, // see "THE errorCode OUT-PARAMETER" above: we decline without naming an error
+    _error_code: *mut u32, // declines without naming an error (see the section 3 header)
 ) -> bool {
     catch_unwind(|| {
         let device = state();
@@ -429,8 +389,10 @@ extern "C" fn get_property_enumerated(
     .unwrap_or(false)
 }
 
-/// UNSIGNED INTEGER - the Multi-State Input's Present_Value, and the Device's
-/// Vendor_Identifier (the stack also uses Vendor_Identifier to build I-Am).
+/// UNSIGNED INTEGER - the Multi-State Input's Present_Value, the Device's
+/// Vendor_Identifier (the stack also uses Vendor_Identifier to build I-Am), and
+/// the Network Port's Reference_Port and BACnet_IP_UDP_Port. (The stack answers a
+/// BACnet/IP port's APDU_Length itself, so it is not served here.)
 extern "C" fn get_property_unsigned_integer(
     device_instance: u32,
     object_type: u16,
@@ -471,10 +433,6 @@ extern "C" fn get_property_unsigned_integer(
             return true;
         }
         if object_type == OBJECT_TYPE_NETWORK_PORT && object_instance == NETWORK_PORT_INSTANCE {
-            if property_identifier == PROPERTY_IDENTIFIER_APDU_LENGTH {
-                unsafe { *value = MAX_APDU_LENGTH };
-                return true;
-            }
             if property_identifier == PROPERTY_IDENTIFIER_REFERENCE_PORT {
                 unsafe { *value = NETWORK_PORT_REFERENCE_PORT_NONE };
                 return true;
@@ -574,19 +532,20 @@ unsafe fn return_character_string(
     encoding_type: *mut u8,
 ) -> bool {
     let mut length = text.len();
-    if length > max_element_count as usize {
+    // The stack holds at most max_element_count - 1 octets: a string that fills
+    // the whole buffer is refused, so cut it one octet shorter.
+    if max_element_count > 0 && length >= max_element_count as usize {
         // Truncate SILENTLY to fit the stack's buffer. max_element_count is
         // MAX_CHARACTER_STRING_SIZE (256 in this build), and our longest
         // strings fit: DEVICE_DESCRIPTION with room to spare, and a
         // --deviceName, which parse_device_name_arg() caps at 255 bytes - so
-        // this never trips here. But if the stack is built with
+        // this never trips here. But if you build with
         // STACK_OPTION_TARGET_EMBEDDED, that limit drops to 64, and a long
         // Object_Name or Description would be clipped mid-word with nothing on
-        // the wire or console to tell you. If
-        // you lengthen any served string, check it against
-        // MAX_CHARACTER_STRING_SIZE for your target, or make this truncation
-        // loud.
-        length = max_element_count as usize;
+        // the wire or console to tell you. If you lengthen any served string,
+        // check it against MAX_CHARACTER_STRING_SIZE for your target, or make
+        // this truncation loud.
+        length = max_element_count as usize - 1;
     }
     std::ptr::copy_nonoverlapping(text.as_ptr(), value as *mut u8, length);
     *value_element_count = length as u32;
@@ -630,14 +589,11 @@ extern "C" fn get_property_character_string(
             if (1..=MULTI_STATE_INPUT_NUMBER_OF_STATES).contains(&property_array_index) {
                 return answer(STATE_TEXT[(property_array_index - 1) as usize]);
             }
-            // The one place in this file where naming an error is clearly right:
-            // the client asked for State_Text[n] and this object has no element n.
-            // That is not "no opinion" - it is a wrong read, and the spec has a
-            // code for it. (At this Stack Pin the stack also checks n against the
-            // length get_property_unsigned_integer serves for index 0 and answers
-            // invalid-array-index before it gets here; this line is what still
-            // answers correctly if that length and this table ever disagree -
-            // without it the client would silently receive an empty string.)
+            // The one place in this file where naming an error is right: the
+            // client asked for State_Text[n] and this object has no element n.
+            // (The stack checks n against the length served for index 0 first;
+            // this line still answers correctly if that length and this table
+            // ever disagree.)
             unsafe { *error_code = ERROR_CODE_INVALID_ARRAY_INDEX };
             return false;
         }
@@ -680,7 +636,148 @@ extern "C" fn get_property_character_string(
 }
 
 // -----------------------------------------------------------------------------
-// 4. main()
+// 4. DeviceCommunicationControl: a password-checked "stop talking"
+//    (DM-DCC-B, an extra - B-SS does not require it)
+//    https://bacnetstack.com/documentation/using-the-stack/device-communication-control/
+//
+// A management station sends DeviceCommunicationControl to tell a device to
+// stop or resume initiating messages - useful to quiet a noisy device during
+// commissioning. The CAS BACnet Stack runs the enable/disable state machine
+// (and the optional re-enable timer); this callback checks the optional
+// password and tells the application what was asked.
+//
+//   enable_disable: 0 = enable (resume), 1 = disable (stop initiating AND
+//                   responding), 2 = disable-initiation (keep responding).
+//   use_time_duration/time_duration: if set, the device auto-re-enables after
+//                   time_duration minutes. The stack handles that timer.
+//
+// Return true to accept. On a false return, set *error_code to the error you
+// mean, on every path. DeviceCommunicationControl sends
+// optional-functionality-not-supported and service-request-denied as SERVICES
+// errors, and any other code as SECURITY / password-failure.
+//
+// NOTE (Protocol_Revision >= 20): the plain "disable" value (1) is DEPRECATED.
+// Even if this callback accepts it, the stack rejects the request with
+// service-request-denied - the standard now expects "disable-initiation" (2)
+// (the device keeps answering reads but stops initiating). So at revision 30
+// only enable (0) and disable-initiation (2) actually take effect.
+// -----------------------------------------------------------------------------
+const DCC_ENABLE: u8 = 0;
+const DCC_DISABLE: u8 = 1;
+const DCC_DISABLE_INITIATION: u8 = 2;
+
+// Not in common/'s constants - defined here. SERVICE_DEVICE_COMMUNICATION_CONTROL
+// is a Services_Supported bit number, like the SERVICE_* constants there.
+const SERVICE_DEVICE_COMMUNICATION_CONTROL: u32 = 17;
+const ERROR_CODE_PASSWORD_FAILURE: u32 = 26;
+const ERROR_CODE_OPTIONAL_FUNCTIONALITY_NOT_SUPPORTED: u32 = 45;
+
+/// The password DeviceCommunicationControl requires, set once in main() from
+/// `--dcc-password` before the callback is registered. A static, because the
+/// callback is a plain `extern "C" fn` and cannot capture a main()-local.
+static DCC_PASSWORD: OnceLock<String> = OnceLock::new();
+
+/// The password check, the same rule as the C++ edition's
+/// CASExampleHelper::PasswordMatches(): an empty required password accepts any
+/// request; otherwise the lengths must match, then every byte (the received
+/// octets against the required password's UTF-8 bytes - never as decoded
+/// strings). The loop does not stop at the first wrong byte, but do not read
+/// that as a security measure: the password crosses the wire in plaintext.
+fn password_matches(received_password: &[u8], required_password: &str) -> bool {
+    let required = required_password.as_bytes();
+    if required.is_empty() {
+        return true; // no password required
+    }
+    if received_password.len() != required.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (received_byte, required_byte) in received_password.iter().zip(required) {
+        difference |= received_byte ^ required_byte;
+    }
+    difference == 0
+}
+
+/// The DeviceCommunicationControl callback (see the section 4 header).
+///
+/// SAFETY of the `unsafe` blocks: `password` points to `password_length`
+/// readable octets (NULL with length 0 when the request has none), and
+/// `error_code` is writable for the duration of the call, per the stack's
+/// documented callback contract.
+extern "C" fn device_communication_control(
+    device_instance: u32,
+    enable_disable: u8,
+    password: *const c_char,
+    password_length: u8,
+    use_time_duration: bool,
+    time_duration: u16,
+    error_code: *mut u32,
+) -> bool {
+    catch_unwind(|| {
+        if device_instance != state().device_instance {
+            // Not our device. Set *error_code on every false return (section 4 header).
+            unsafe { *error_code = ERROR_CODE_OPTIONAL_FUNCTIONALITY_NOT_SUPPORTED };
+            return false;
+        }
+        // The password arrives as password_length octets (no password: NULL, length 0).
+        let received_password: &[u8] = if password.is_null() || password_length == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(password as *const u8, password_length as usize) }
+        };
+        let required_password = DCC_PASSWORD.get().map(String::as_str).unwrap_or(DEFAULT_DCC_PASSWORD);
+        // The password crosses the wire in plaintext: a guard against accidents, not security.
+        if !password_matches(received_password, required_password) {
+            // password-failure: the stack pairs it with Error Class SECURITY (cl. 16.1.1.3.1).
+            println!("DeviceCommunicationControl: REJECTED (password failure)");
+            unsafe { *error_code = ERROR_CODE_PASSWORD_FAILURE };
+            return false;
+        }
+
+        // NOTE: the stack applies the deprecation rule AFTER this callback. For
+        // the deprecated plain "disable" (1) it overrides our acceptance and
+        // answers service-request-denied - so the line we print for that case
+        // reflects the request received, not a state the device entered.
+        let action = match enable_disable {
+            DCC_ENABLE => "enable (resume communication)",
+            DCC_DISABLE => "disable (1) - DEPRECATED, the stack will reject this",
+            DCC_DISABLE_INITIATION => "disable-initiation (keep responding)",
+            _ => "unknown",
+        };
+        if use_time_duration {
+            println!("DeviceCommunicationControl: {action} for {time_duration} minute(s)");
+        } else {
+            println!("DeviceCommunicationControl: {action} (indefinitely)");
+        }
+        // Accept. Nothing to write to *error_code on the success path.
+        true
+    })
+    .unwrap_or(false)
+}
+
+/// `--dcc-password <string>`: the password DeviceCommunicationControl requires
+/// (common/ has no password helper, so this example reads it).
+fn parse_dcc_password_arg(arguments: &[String], default_password: &str) -> String {
+    for index in 1..arguments.len().saturating_sub(1) {
+        if arguments[index] == "--dcc-password" {
+            return arguments[index + 1].clone();
+        }
+    }
+    default_password.to_string()
+}
+
+/// The --help text for the option this example reads itself (the shared helper
+/// lists --help, --version, --deviceID, --deviceName and --port).
+fn print_example_options() {
+    println!("This example's own option:");
+    println!("  --dcc-password <string>");
+    println!("                    The password DeviceCommunicationControl requires.");
+    println!("                    Default \"\" (no password required). It crosses the");
+    println!("                    wire in plaintext: a guard against accidents, not security.");
+}
+
+// -----------------------------------------------------------------------------
+// 5. main(): load the stack, create the device and its objects, then run it
 // -----------------------------------------------------------------------------
 
 /// The stack library's file name on this OS (the stack's CMake shared-library build).
@@ -700,7 +797,7 @@ fn stack_library_file_name() -> &'static str {
 ///   2. The run directory: the folder that holds this executable. A release
 ///      ships the executable WITHOUT the library (it is a licensed product), so
 ///      this is where a licensed customer puts it.
-///   3. A development checkout only: submodules/cas-bacnet-stack/bin/, where the
+///   3. A development checkout only: submodules/cas-bacnet-stack/dist/, where the
 ///      submodule's build puts the library, found by walking up from the
 ///      executable's folder (target/release/ -> the repository root). Searched
 ///      only if that folder exists.
@@ -714,7 +811,7 @@ fn stack_library_candidates() -> Vec<PathBuf> {
         candidates.push(run_directory.join(file_name));
         let checkout_bin = run_directory
             .ancestors()
-            .map(|folder| folder.join("submodules").join("cas-bacnet-stack").join("bin"))
+            .map(|folder| folder.join("submodules").join("cas-bacnet-stack").join("dist"))
             .find(|folder| folder.is_dir());
         if let Some(folder) = checkout_bin {
             candidates.push(folder.join(file_name));
@@ -727,37 +824,26 @@ fn stack_library_candidates() -> Vec<PathBuf> {
 enum StackLoadError {
     /// No candidate folder has the library file.
     Missing { searched: Vec<PathBuf> },
-    /// The file is there but the operating system or the adapter refused it.
-    Failed { path: PathBuf, error: String },
+    /// The file is there but the operating system refused it (the adapter's
+    /// message names the file).
+    Failed { error: String },
 }
 
 /// Load the CAS BACnet Stack - the Rust edition's LoadBACnetFunctions().
 ///
-/// The adapter opens the library at its first BACnetStack_* call, from the path
-/// in CAS_BACNET_STACK_LIBRARY_PATH. So this finds the library first (above),
-/// opens it here, and only then points that variable at the exact file found
-/// and makes the first call. Single-threaded at this point (nothing else has
-/// started), so setting a process environment variable is safe.
-///
-/// WORKAROUND - ADAPTER DEFECT (cas-bacnet-stack#3970, TODO.md): the adapter's
-/// load_library() calls `.unwrap()` on the load, so a missing or broken library
-/// PANICS inside its Lazy static on the first BACnetStack_* call, instead of
-/// returning the Err that every binding's BACnetResult promises. No binding is
-/// touched until the library has been found and opened here, so a missing
-/// library is reported as a message, never a panic.
+/// The adapter opens the library once, from the path in
+/// CAS_BACNET_STACK_LIBRARY_PATH. So this finds the library first, in this
+/// example's search order (above), points that variable at the exact file found,
+/// and then calls the adapter's load(), which opens it now and returns an Err
+/// (never a panic) if it cannot. No other binding is called before this. Nothing
+/// else has started yet, so setting a process environment variable here is safe.
 fn load_bacnet_functions() -> Result<(), StackLoadError> {
     let candidates = stack_library_candidates();
     let Some(path) = candidates.iter().find(|path| path.is_file()).cloned() else {
         return Err(StackLoadError::Missing { searched: candidates });
     };
-    let probe = unsafe { libloading::Library::new(&path) }
-        .map_err(|error| StackLoadError::Failed { path: path.clone(), error: error.to_string() })?;
     std::env::set_var("CAS_BACNET_STACK_LIBRARY_PATH", &path);
-    let loaded = bacnet::BACnetStack_GetAPIMajorVersion()
-        .map(|_| ())
-        .map_err(|error| StackLoadError::Failed { path: path.clone(), error: error.to_string() });
-    drop(probe); // the adapter holds its own handle now
-    loaded
+    bacnet::load().map_err(|error| StackLoadError::Failed { error: error.to_string() })
 }
 
 /// Print why the stack could not be loaded, to stderr - the series' message.
@@ -784,14 +870,8 @@ fn print_stack_load_error(error: &StackLoadError) {
             eprintln!("  - Licensed customers: build the library from the cas-bacnet-stack submodule");
             eprintln!("    (see README.md) and place {file_name} next to this executable.");
         }
-        StackLoadError::Failed { path, error } => {
-            eprintln!("ERROR: The CAS BACnet Stack library could not be loaded.");
-            eprintln!();
-            eprintln!("  File:  {}", path.display());
-            eprintln!("  Error: {error}");
-            eprintln!();
-            eprintln!("Build it from the cas-bacnet-stack submodule (see README.md) for this");
-            eprintln!("operating system and architecture, and place it next to this executable.");
+        StackLoadError::Failed { error } => {
+            eprintln!("Error: failed to load the CAS BACnet Stack: {error}");
         }
     }
 }
@@ -813,7 +893,13 @@ fn main() -> ExitCode {
     // --help / --version print and exit, so handle them before we bind a socket.
     let arguments: Vec<String> = std::env::args().collect();
     // The last argument lists --deviceName in --help: this example reads it.
+    // The help lists exactly the options this example reads: the shared ones
+    // (with --deviceName), then --dcc-password (section 4).
     if helper::handle_help_and_version_args_with_options(&arguments, APP_NAME, APP_VERSION, true) {
+        if arguments.iter().skip(1).any(|argument| matches!(argument.as_str(), "--help" | "-h" | "/?")) {
+            println!();
+            print_example_options();
+        }
         return ExitCode::SUCCESS;
     }
     if let Err(error) = &stack {
@@ -828,7 +914,13 @@ fn main() -> ExitCode {
         device.device_instance = device_instance;
         device.device_name = device_name.clone();
     }
+    let dcc_password = parse_dcc_password_arg(&arguments, DEFAULT_DCC_PASSWORD);
     helper::print_version(APP_NAME, APP_VERSION);
+    if !dcc_password.is_empty() {
+        // Say THAT a password is set, never what it is.
+        println!("FYI: DeviceCommunicationControl requires a password (--dcc-password).");
+    }
+    let _ = DCC_PASSWORD.set(dcc_password); // main() is the only writer, once
 
     // --- Bind the BACnet/IP socket -------------------------------------------
     // Tell the helper which Network Port object owns the socket it binds. The
@@ -852,23 +944,28 @@ fn main() -> ExitCode {
     }
 
     // --- Register callbacks --------------------------------------------------
-    // The transport + time callbacks are shared boilerplate; the property
-    // callbacks are specific to this example.
+    // The transport + time callbacks are shared boilerplate.
+    // The property callbacks (section 3) and the DeviceCommunicationControl
+    // callback (section 4) are specific to this example.
+    // https://bacnetstack.com/documentation/api-reference/property-callbacks/
     let registered = helper::register_common_callbacks()
         && bacnet::BACnetStack_RegisterCallbackGetPropertyReal(Some(get_property_real)).is_ok()
         && bacnet::BACnetStack_RegisterCallbackGetPropertyEnumerated(Some(get_property_enumerated)).is_ok()
         && bacnet::BACnetStack_RegisterCallbackGetPropertyUnsignedInteger(Some(get_property_unsigned_integer)).is_ok()
         && bacnet::BACnetStack_RegisterCallbackGetPropertyCharacterString(Some(get_property_character_string)).is_ok()
         && bacnet::BACnetStack_RegisterCallbackGetPropertyBool(Some(get_property_bool)).is_ok()
-        && bacnet::BACnetStack_RegisterCallbackGetPropertyOctetString(Some(get_property_octet_string)).is_ok();
+        && bacnet::BACnetStack_RegisterCallbackGetPropertyOctetString(Some(get_property_octet_string)).is_ok()
+        // DeviceCommunicationControl (section 4) - the extra, DM-DCC-B.
+        && bacnet::BACnetStack_RegisterCallbackDeviceCommunicationControl(Some(device_communication_control)).is_ok();
     if !registered {
         println!("Error: Failed to register the CAS BACnet Stack callbacks.");
         return ExitCode::FAILURE;
     }
 
-    // Every stack setup call returns a bool (here wrapped in the adapter's
-    // Result: Err = the symbol was not found); a real device should always check
-    // it, so this example does too.
+    // Every stack setup call returns a bool; a real device should always check
+    // it, so this example does too. The adapter wraps it in a Result whose Err
+    // means the symbol was not found in the library; ok() treats that Err the
+    // same as the stack answering false, so either one stops the example here.
     let ok = |result: cas_bacnet_stack_adapters::BACnetResult<bool>| result.unwrap_or(false);
 
     // --- Create the device ---------------------------------------------------
@@ -890,13 +987,12 @@ fn main() -> ExitCode {
 
     // Discovery: Who-Is/I-Am (DM-DDB-B) and Who-Has/I-Have (DM-DOB-B).
     //
-    // These need enabling even though the device already ANSWERS them. The
-    // stack's service defaults are whoIs + whoHas + readProperty only
-    // (BACnetDBDevice.cpp) - iAm and iHave are left FALSE. Who-Is is answered and
-    // the start-up I-Am is sent regardless, because neither is gated on the bit;
-    // but Protocol_Services_Supported is emitted verbatim from that bitstring, so
-    // without these calls the device DOES I-Am and I-Have while telling every
-    // client it supports neither. The README claims DM-DDB-B and DM-DOB-B; this
+    // These need enabling even though the device already ANSWERS them. By
+    // default the stack enables only Who-Is, Who-Has and ReadProperty. Who-Is is
+    // answered and the start-up I-Am is sent regardless, but
+    // Protocol_Services_Supported lists only the enabled services, so without
+    // these calls the device sends I-Am and I-Have while telling every client it
+    // supports neither. The README claims DM-DDB-B and DM-DOB-B; this
     // is what makes the claim true on the wire.
     if !ok(bacnet::BACnetStack_SetServiceEnabled(device_instance, SERVICE_WHO_IS, true))
         || !ok(bacnet::BACnetStack_SetServiceEnabled(device_instance, SERVICE_I_AM, true))
@@ -904,6 +1000,14 @@ fn main() -> ExitCode {
         || !ok(bacnet::BACnetStack_SetServiceEnabled(device_instance, SERVICE_I_HAVE, true))
     {
         println!("Error: Failed to enable the discovery services (Who-Is/I-Am, Who-Has/I-Have).");
+        return ExitCode::FAILURE;
+    }
+
+    // DeviceCommunicationControl (DM-DCC-B) - the one extra, not required by
+    // B-SS. Without this the request is rejected as unrecognized-service, even
+    // with the callback registered above.
+    if !ok(bacnet::BACnetStack_SetServiceEnabled(device_instance, SERVICE_DEVICE_COMMUNICATION_CONTROL, true)) {
+        println!("Error: Failed to enable the DeviceCommunicationControl service.");
         return ExitCode::FAILURE;
     }
 
@@ -922,6 +1026,7 @@ fn main() -> ExitCode {
     }
 
     // --- Add the Network Port object -----------------------------------------
+    // https://bacnetstack.com/documentation/data-links/bacnet-ip/network-port/
     // Every BACnet device (Protocol_Revision 17+) must have at least one Network
     // Port object describing the port it talks on. This one is the BACnet/IP
     // application port; it is the lowest layer, so its reference port is "none".
@@ -992,7 +1097,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    // The Simulation's test-only broken-wire hook (section 2).
+    // The simulation's test-only broken-wire hook (section 2).
     let sensor_fault_file =
         std::env::var_os(SENSOR_FAULT_FILE_VARIABLE).filter(|value| !value.is_empty()).map(PathBuf::from);
 
@@ -1017,9 +1122,10 @@ fn main() -> ExitCode {
 
     // --- Run the stack -------------------------------------------------------
     // BACnetStack_Tick() processes incoming messages and timers. Call it
-    // continuously, step the sensor Simulation beside it, and poll the keyboard
+    // continuously, step the sensor simulation beside it, and poll the keyboard
     // for interactive commands. Everything that touches the stack happens on
     // this one thread.
+    // https://bacnetstack.com/documentation/using-the-stack/lifecycle/
     let mut simulation = SensorSimulation::new(sensor_fault_file);
     while running.load(Ordering::SeqCst) {
         let _ = bacnet::BACnetStack_Tick();

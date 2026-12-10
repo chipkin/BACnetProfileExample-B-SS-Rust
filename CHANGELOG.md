@@ -8,6 +8,92 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-09
+
+### Added
+
+- **DeviceCommunicationControl (DM-DCC-B), an extra B-SS does not require.**
+  `src/main.rs` section 4 checks the optional password (empty = none required;
+  the lengths, then every byte, the rule of the C++ edition's
+  `PasswordMatches`) and accepts enable and disable-initiation; the service is
+  enabled and the callback registered through the stack's Rust adapter. The
+  README, PICS and VeriBACnet project files mark it "not required by B-SS".
+- **`--dcc-password <string>`** sets that password at start-up (default empty:
+  no password required). `--help` lists it, and the start-up says when a
+  password is set.
+- **`tests/dcc_test.py`** (copied from the C++ edition): a wrong or missing
+  password is refused with `password-failure`, the deprecated `disable` with
+  `service-request-denied`; disable-initiation and enable with the right
+  password are accepted and the sensor keeps answering. Run by
+  `run_wire_tests.py`; `configuration_test.py` now expects `--dcc-password` in
+  `--help`.
+
+### Changed
+
+- Updated to CAS BACnet Stack 6.x `343774c8` (6.3.0, 2026-12-09). The PICS
+  Firmware Revision is now 6.3.0.0, and the VeriBACnet project (device snapshot,
+  EPICS and IUT description) is re-captured from the 6.3.0 build.
+- The stack library is now found in the submodule's `dist/` folder, where 6.1.2's `cmake --install` puts it (it was `bin/`). The CI workflow, the run-time search and the build instructions all use `dist/`.
+- **The stack is loaded with the adapter's own `load()`.** `load_bacnet_functions()`
+  still finds the library in the same order (`CAS_BACNET_STACK_LIBRARY_PATH`, the
+  executable's folder, the checkout's `submodules/cas-bacnet-stack/dist/`) and
+  points the adapter at it, but no longer opens it itself first: the stack's Rust
+  adapter now returns a library it cannot open as an error instead of panicking.
+  A library that is found but cannot be opened prints
+  `Error: failed to load the CAS BACnet Stack: ...`, the same line as the other
+  editions.
+- **Links to the stack documentation on bacnetstack.com:** the profile and BIBB
+  pages, building the examples and presets, the new-device checklist, serving
+  property values, the property callbacks, the callback types, the Network Port
+  and the `BACnetStack_Tick()` lifecycle. The README's "What is BACnet?" now
+  points to the BACnet primer.
+- **The profile example table** links each profile to its bacnetstack.com page,
+  and names the stack issues blocked examples wait on without linking them.
+- **README sections in the series order.** The intro no longer tells the port's
+  history; "How the Rust binding differs" is now part of Build (the binding
+  notes at the top of `src/main.rs` moved there); "Run a release" is part of
+  Run; Prerequisites has Windows and Linux parts; the note about the old
+  MSBuild build is gone; the options table says this port has no `--xml`.
+- **Shorter comments in `src/main.rs`:** the property callback section explains
+  the `error_code` argument and the stack's fallback in a few lines and links
+  the tutorial; the section headers say what each section does; the `ok()`
+  helper says that it treats a missing symbol like a `false` from the stack.
+  History notes and references to internal stack files are gone.
+- **Plain words instead of undefined terms** ("Simulation", "BACnet Surface",
+  "Failure Mode", "Peer", "Profile Function", "lore-bearing", "Stack Pin"); the
+  README defines the Wire Tests.
+- **TUTORIAL.md** lists what the Network Port and `Reliability` need you to
+  serve.
+- **`tests/discovery_test.py`** describes its three named Network Port reads
+  instead of citing issue numbers, in its comments and check messages.
+- **TODO.md** no longer has a section about an internal test tool or the
+  fixed adapter defect, and names a stack issue without a link the reader
+  cannot open.
+- CI: the checkout no longer leaves the access token in `.git/config`
+  (`persist-credentials: false`). The Wire Tests step's comment no longer uses
+  internal terms, and the header points to the README's "Run" section (it
+  pointed to "Run a release", which moved).
+- docs/PICS.md gives Firmware Revision 6.1.2.0, the stack this example is built
+  on.
+
+### Fixed
+
+- `get_property_unsigned_integer` no longer has a branch for the Network Port's
+  `APDU_Length`: the stack answers it for a BACnet/IP port and never asks.
+- `return_character_string` cuts a too-long string to `max_element_count - 1`
+  bytes: the stack refuses a string that fills its whole buffer.
+- `src/main.rs` and TUTORIAL.md said a missed `Object_Name` reads back as
+  `"undefined"` (and TUTORIAL.md that a missed `Present_Value` reads back as
+  `value-not-initialized`); with this stack they read back as
+  `"Object <type>,<instance>"` and `read-access-denied`.
+- **The VeriBACnet project matches this build again**, so its 7.1.1 and 7.1.3
+  pass (they failed). The device snapshot is re-captured; the EPICS and IUT
+  description give Firmware_Revision 6.1.2.0 (they had 6.0.23.0), and the EPICS
+  lists the Network Port's BBMD_Accept_FD_Registrations,
+  BBMD_Broadcast_Distribution_Table and BBMD_Foreign_Device_Table, which stack
+  6.1.2 lists on every BACnet/IP port it can make a BBMD (Table 12-71.3,
+  footnote 4).
+
 ## [1.2.1] - 2026-11-02
 
 Built on CAS BACnet Stack 6.x (`1e7dffe2b`).

@@ -3,6 +3,19 @@
 All notable changes to the vendored Rust `common/` helpers. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Removed
+
+- `PROPERTY_IDENTIFIER_APDU_LENGTH` (`constants.rs`): the example no longer
+  serves the Network Port's `APDU_Length` (the stack answers it).
+
+### Changed
+
+- The `STACK_LOADED` comment (`cas_example_helper.rs`) says why no binding may
+  be called before `main()` loads the stack, without naming a private stack
+  issue.
+
 ## [1.2.0] - unreleased
 
 The C++ `common/` 3.5.0 `--deviceName` option, for the Rust edition.

@@ -22,7 +22,7 @@ CAS BACnet Stack through the stack's own Rust adapter
   Statement: every object, every property, and who answers it.
 
 > **Versions:** this document describes **example v1.3.0**, built and verified
-> against **CAS BACnet Stack 6.3.0** (`6.x` @ `343774c8d`, the shared
+> against **CAS BACnet Stack 6.4.0** (`6.x` @ `1cafa459b`, the shared
 > library built from the submodule with the stack's CMake, loaded at run time through the
 > stack's Rust adapter compiled in place from the submodule), at
 > **Protocol_Revision 30**, with the Rust `common/` helper at **v1.2.0** and
@@ -362,7 +362,7 @@ Expected output:
 
 ```
 BACnet B-SS (Smart Sensor) Example - Rust v1.3.0
-CAS BACnet Stack version: 6.3.0.0
+CAS BACnet Stack version: 6.4.0.0
 Common helper (common/) version: 1.2.0
 FYI: Listening for BACnet/IP on UDP port 47825 (Network Port 1).
 TX 21 bytes to <your-subnet-broadcast>:47825 (broadcast) (Network Port 1) - Unconfirmed: I-Am
